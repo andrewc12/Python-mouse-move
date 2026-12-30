@@ -3099,10 +3099,11 @@ def main() -> None:
     ap.add_argument("--admin-hands", action="store_true",
                     help="start voice_mouse_hands.py elevated (UAC prompt) if it is not already running, "
                          "and use it. Only that small file is elevated; this program and its models are not")
-    ap.add_argument("--local-ui", action="store_true",
-                    help="with --use-hands: draw the grid and status box in this program instead of in the "
-                         "hands (they are drawn by the hands, which can hold the UI-access privilege, when "
-                         "the hands support it)")
+    ap.add_argument("--hands-ui", action="store_true",
+                    help="with --use-hands: let the hands process draw the grid and status box (needed for the "
+                         "UI-access top layer; experimental - the default is to draw them in this program, "
+                         "which is known to look right)")
+    ap.add_argument("--local-ui", action="store_true", help=argparse.SUPPRESS)      # old name; now the default
     ap.add_argument("--hands-file", default=default_token_file(), metavar="FILE",
                     help="where the hands process publishes its port and token (default: %(default)s)")
     ap.add_argument("--hide-console", action="store_true",
@@ -3231,7 +3232,7 @@ def main() -> None:
     else:
         mouse, keyboard, window, media_dev, typer = WinMouse(), WinKeyboard(), WinWindow(), WinMedia(), None
     screen = primary_screen()
-    if hands is not None and hands.ui and not args.local_ui:
+    if hands is not None and hands.ui and args.hands_ui and not args.local_ui:
         overlay, pill = start_remote_ui(hands, args.corner, not args.no_minor_grid, args.overlay_inset,
                                         not args.no_adapt_inset, not args.no_keep_on_top)
         print("The grid and status box are drawn by the hands process "
