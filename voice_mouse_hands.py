@@ -472,6 +472,8 @@ class UiHost:
     def _apply_pill(self, f: dict) -> None:
         if "state" in f and f["state"] != getattr(self.pill, "state", None):
             self.pill.set(f["state"])
+        if "note" in f:
+            self.pill.flash(f["note"])
         if "level" in f:
             self.pill.set_level(f["level"])
         if "heard" in f:
@@ -499,7 +501,7 @@ class UiHost:
         with self.lock:
             self.events.append(name)
 
-    DEFAULTS = {"corner": "bottom-right", "minor_grid": True, "inset": 1, "adapt": True, "keep_on_top": True}
+    DEFAULTS = {"corner": "top-left", "minor_grid": True, "inset": 1, "adapt": True, "keep_on_top": True}
 
     def ensure(self) -> None:
         if self.overlay is None:
@@ -629,6 +631,10 @@ class Hands:
             if not isinstance(msg["heard"], str) or len(msg["heard"]) > MAX_HEARD:
                 raise BadRequest(f"heard must be a string of at most {MAX_HEARD} characters")
             fields["heard"], fields["seq"] = msg["heard"], _int(msg, "seq", 0, 2 ** 31) if "seq" in msg else 0
+        if "note" in msg:
+            if not isinstance(msg["note"], str) or len(msg["note"]) > 100:
+                raise BadRequest("note must be a string of at most 100 characters")
+            fields["note"] = msg["note"]
         self.ui.submit(self.ui.ensure)            # first use before ui_init: defaults (also waits for it)
         return {"events": self.ui.update_pill(fields)}
 

@@ -1193,6 +1193,68 @@ def test_locked_status_box_disappears_after_24_seconds_and_returns_on_unlock():
         UI.raise_topmost = saved
 
 
+def test_timed_lock_parsing_and_whole_utterance_rule():
+    assert validate("lock time sixty minutes", AWAKE) == [TimedLock(3600)]
+    assert validate("lock time three hours", AWAKE) == [TimedLock(3 * 3600)]
+    assert validate("lock time one hour", AWAKE) == [TimedLock(3600)]
+    assert validate("lock time twenty five minutes", AWAKE) == [TimedLock(1500)]
+    for bad in ("lock time", "lock time sixty", "lock time zero minutes", "lock time thirty hours",
+                "lock time five minutes click", "click lock time five minutes", "lock time five seconds",
+                "lock time five minutes lock one two three four"):
+        assert validate(bad, AWAKE) is None, bad
+    for st in (SLEEPING, GRID, DICTATE, LOCKED):
+        assert validate("lock time sixty minutes", st) is None
+    assert "lock time sixty minutes" in AWAKE_SENTENCES
+
+
+def test_timed_lock_refuses_early_unlock_and_says_how_long_is_left():
+    now, notes = [100.0], []
+    c, m, o = make()
+    c.clock, c.on_note = (lambda: now[0]), notes.append
+    c.handle("start"); c.handle(TimedLock(3600))
+    assert c.state == LOCKED
+    now[0] += 600; c.handle("unlock")
+    assert c.state == LOCKED and notes == ["50 minutes left"]
+    now[0] += 3000; c.handle("unlock")                     # exactly an hour in: allowed
+    assert c.state == AWAKE and c.lock_until is None
+    c.handle("lock"); c.handle("unlock")                   # an ordinary lock is never timed
+    assert c.state == AWAKE and notes == ["50 minutes left"]
+
+
+def test_describe_wait():
+    assert describe_wait(30) == "less than a minute left"
+    assert describe_wait(61) == "2 minutes left"
+    assert describe_wait(3600) == "1 hour left"
+    assert describe_wait(2 * 3600 + 5 * 60) == "2 hours 5 minutes left"
+    assert describe_wait(60) == "1 minute left"
+
+
+def test_status_box_flash_pops_up_while_locked_then_hides_again():
+    import voice_mouse_ui as UI
+    class Win:
+        def __init__(self): self.shown = True
+        def after(self, ms, fn): return 1
+        def after_cancel(self, j): pass
+        def withdraw(self): self.shown = False
+        def deiconify(self): self.shown = True
+        def winfo_ismapped(self): return self.shown
+    p = object.__new__(UI.StatusPill)
+    p.win, p.hard, p.hidden, p._lock_job, p._hint_job = Win(), False, False, None, None
+    p.heard_text, p._heard_seq, p._heard_job, p._lock_deadline = "", -1, None, None
+    p._draw = p._place = lambda: None
+    saved, real = UI.raise_topmost, UI.time.monotonic
+    UI.raise_topmost = lambda w: None
+    clock = [0.0]; UI.time.monotonic = lambda: clock[0]
+    try:
+        p.set(LOCKED); clock[0] += 25; p.tick(); assert p.hidden
+        p.flash("50 minutes left")
+        assert not p.hidden and p.win.shown and "50 minutes left" in p.label_text
+        clock[0] += 7; p.tick(); assert p.win.shown
+        clock[0] += 2; p.tick(); assert p.hidden and not p.win.shown
+    finally:
+        UI.raise_topmost, UI.time.monotonic = saved, real
+
+
 def test_reframer_recuts_blocks_into_frames():
     r = Reframer(960)
     assert r.push(bytes(1600)) == [bytes(960)] and len(r.buf) == 640

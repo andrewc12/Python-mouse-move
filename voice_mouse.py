@@ -105,7 +105,7 @@ Hotkey (no voice needed): tap Ctrl + Left-Windows together, then let go. It togg
 sleeping and listening (and leaves the grid). A high beep = now listening, low beep = sleeping.
 Ctrl+Win combined with any other key (e.g. virtual-desktop switching) is left alone.
 Disable with --no-hotkey.
-You can also click the status box in the bottom-right corner to toggle listening; its \u21c4
+You can also click the status box in the top-left corner to toggle listening; its \u21c4
 button moves the box round the four screen corners (start somewhere else with --corner top-left).
 
 How recognition is kept tidy (the "page delta" problem): (1) the recogniser's vocabulary comes from
@@ -255,6 +255,7 @@ COMMAND_TABLE: tuple[CommandSpec, ...] = (
 WINDOW_COMMANDS = {p: c.token for c in COMMAND_TABLE if c.window for p in c.phrases}
 RELOAD_PHRASE = next(c.phrases[0] for c in COMMAND_TABLE if c.token == "reload")   # -> "reload"
 # Two-word phrases first, then single words (the parser relies on that order).
+LOCK_UNITS = {"minute": 60, "minutes": 60, "hour": 3600, "hours": 3600}
 LOCK_WORDS, UNLOCK_WORDS = LOCK_PHRASE_T[0], ("unlock", "one", "two", "three", "four")
 PHRASES = {p: c.token for n in (5, 3, 2, 1) for c in COMMAND_TABLE if c.in_phrases
            for p in c.phrases if len(p) == n}
@@ -465,7 +466,8 @@ def build_command_grammar(mode: str = "any", media: bool = True) -> _G:
         return _plus(_alt(*common, grid_only))
     if mode == "awake":
         in_grid = _alt(*common, grid_only)              # after "mouse grid" anything may follow
-        return _alt(_phrase(" ".join(LOCK_WORDS)),         # "lock ..." is only ever the whole utterance
+        timed = _seq(_phrase("lock time"), number, _words(sorted(LOCK_UNITS)))
+        return _alt(_phrase(" ".join(LOCK_WORDS)), timed,  # "lock ..." is only ever the whole utterance
                     _plus(_alt(page, scroll, press, clicks, stop, *awake_only,
                                _seq(mouse_grid, _opt(_plus(in_grid))))))
     raise ValueError(mode)
@@ -479,7 +481,8 @@ _COMMON_EXAMPLES = ["mouse grid", "page down", "page up", "scroll down", "scroll
                     "press left arrow", "stop listening"] + _CLICKS
 BASE_EXAMPLES = _COMMON_EXAMPLES + ["move mouse", "mark", "back", "cancel", "start listening"] + list(NUMBER_WORDS)
 GRID_BASE_EXAMPLES = [e for e in BASE_EXAMPLES if e != "start listening"]
-AWAKE_BASE_EXAMPLES = (list(_COMMON_EXAMPLES) + [" ".join(LOCK_WORDS)] + MEDIA_EXAMPLES + [" ".join(RELOAD_PHRASE)]
+AWAKE_BASE_EXAMPLES = (list(_COMMON_EXAMPLES) + [" ".join(LOCK_WORDS), "lock time sixty minutes",
+                                                 "lock time three hours", "lock time one hour"] + MEDIA_EXAMPLES + [" ".join(RELOAD_PHRASE)]
                        + [" ".join(k) for k in WINDOW_COMMANDS] + ["press context menu", "start menu", "dictate"])
 
 
@@ -605,6 +608,29 @@ class KeyPress:
 class ModClick:
     kind: str                   # left / right / double
     mods: tuple[str, ...]       # ctrl / alt / shift, held for the click
+
+
+@dataclass(frozen=True)
+class TimedLock:
+    """"lock time <N> minutes|hours": lock, and refuse to unlock until the time is up."""
+    seconds: int
+
+
+MAX_LOCK_SECONDS = 24 * 3600
+
+
+def is_lock(c) -> bool:
+    return c == "lock" or isinstance(c, TimedLock)
+
+
+def describe_wait(seconds: float) -> str:
+    """'47 minutes left', '2 hours 5 minutes left', 'less than a minute left'."""
+    mins = int(-(-seconds // 60))                       # round up: never claim less time than there is
+    if mins <= 1 and seconds < 60:
+        return "less than a minute left"
+    h, m = divmod(mins, 60)
+    parts = ([f"{h} hour{'s' if h != 1 else ''}"] if h else []) + ([f"{m} minute{'s' if m != 1 else ''}"] if m else [])
+    return " ".join(parts) + " left"
 
 
 @dataclass(frozen=True)
@@ -815,6 +841,16 @@ def parse_commands(text, min_word_conf: float = 0.0, strict: bool = False, media
             else:
                 bad = True
             continue
+        if words[i:i + 2] == ["lock", "time"]:               # "lock time sixty minutes" / "... three hours"
+            num = parse_number(words, i + 2)
+            unit = LOCK_UNITS.get(words[num[1]]) if num and num[1] < len(words) else None
+            secs = num[0] * unit if num and unit else 0
+            if 0 < secs <= MAX_LOCK_SECONDS:
+                out.append(TimedLock(secs))
+            else:
+                bad = True                                  # no number, no unit, zero, or over 24 hours
+            i = num[1] + 1 if num and unit else len(words)
+            continue
         long = next((n for n in (5, 3) if tuple(words[i:i + n]) in PHRASES), None)
         if long:                                            # lock / unlock: whole phrase or nothing
             out.append(PHRASES[tuple(words[i:i + long])])
@@ -917,6 +953,8 @@ def command_token(cmd) -> str:
         return "scroll"
     if isinstance(cmd, Media):
         return "media"
+    if isinstance(cmd, TimedLock):
+        return "lock"
     if isinstance(cmd, ModClick):
         return cmd.kind                 # a modified click is allowed wherever the plain click is
     return cmd
@@ -942,7 +980,7 @@ def sequence_valid(cmds: list, state: str) -> bool:
     """Can this command sequence be said starting in `state`? Uses ALLOWED and next_state, so
     grid words only count inside the grid (or right after "mouse grid"), "start listening" only
     when asleep, nothing but "start" while asleep, and so on."""
-    if any(c in ("lock", "unlock") for c in cmds) and len(cmds) != 1:
+    if any(is_lock(c) or c == "unlock" for c in cmds) and len(cmds) != 1:
         return False                    # lock / unlock only as the entire utterance
     for c in cmds:
         token = command_token(c)
@@ -963,7 +1001,7 @@ class Controller:
     """State machine: SLEEPING <-> AWAKE <-> GRID / DICTATE / LOCKED. Talks to `mouse` and `overlay`."""
 
     def __init__(self, bounds: Region, mouse, overlay, on_state=lambda s: None, keyboard=None,
-                 media=None, on_reload=None, windows=None, dictation=None):
+                 media=None, on_reload=None, windows=None, dictation=None, on_note=None, clock=None):
         self.nav = GridNavigator(bounds)
         self.on_reload = on_reload or (lambda: print("reload requested (nothing wired up)"))
         self.mouse, self.overlay, self.on_state = mouse, overlay, on_state
@@ -973,6 +1011,9 @@ class Controller:
         self.dictation = dictation            # DictationSession (or a stand-in); see "dictate"
         self.state = SLEEPING
         self.mark: tuple[int, int] | None = None
+        self.on_note = on_note or (lambda text: None)    # short message for the status box
+        self.clock = clock or time.monotonic
+        self.lock_until: float | None = None             # timed lock: earliest moment unlocking works
 
     def _set(self, state: str) -> None:
         if state == SLEEPING:
@@ -1066,7 +1107,14 @@ class Controller:
 
         if self.state == LOCKED:              # nothing but the unlock phrase gets this far
             if cmd == "unlock":
-                self._set(AWAKE)
+                left = self.lock_until - self.clock() if self.lock_until is not None else 0
+                if left > 0:                          # timed lock still running: refuse, and say how long
+                    text = describe_wait(left)
+                    print(f"still locked: {text}")
+                    self.on_note(text)
+                else:
+                    self.lock_until = None
+                    self._set(AWAKE)
             return
 
         if self.state == DICTATE:             # speech is going to the dictation engine, not Vosk
@@ -1081,7 +1129,10 @@ class Controller:
                 self._set(SLEEPING)
             elif cmd == "dictate":
                 self._start_dictation()
-            elif cmd == "lock":
+            elif is_lock(cmd):
+                self.lock_until = (self.clock() + cmd.seconds) if isinstance(cmd, TimedLock) else None
+                if self.lock_until is not None:
+                    print(f"locked for {cmd.seconds // 60} minutes")
                 self._set(LOCKED)
             elif cmd == "reload":
                 self.on_reload()
@@ -1389,7 +1440,7 @@ class SpeechThread(threading.Thread):
         src = words or text
         if self.lenient and state != LOCKED:
             cmds = parse_commands(src, min_word_conf=self.word_conf, media=self.media) or None
-            if cmds and "lock" in cmds and len(cmds) != 1:
+            if cmds and any(is_lock(c) for c in cmds) and len(cmds) != 1:
                 return None             # lock is never part of a longer utterance, even leniently
             return cmds
         return validate(src, state, self.word_conf, self.media)
@@ -2268,7 +2319,7 @@ class RemotePill:
     last-heard phrase are sent together by flush(), once per poll, whose reply also carries clicks."""
     CORNERS = CORNERS
 
-    def __init__(self, hands: HandsClient, corner: str = "bottom-right"):
+    def __init__(self, hands: HandsClient, corner: str = "top-left"):
         self.hands, self.corner = hands, corner
         self.state, self.level, self.heard, self.seq = SLEEPING, 0.0, "", 0
         self.on_click = lambda: None
@@ -2281,6 +2332,9 @@ class RemotePill:
 
     def set_level(self, v: float) -> None:
         self.level = v
+
+    def flash(self, text: str) -> None:
+        self._send(note=text[:100])
 
     def set_heard(self, text: str, seq: int = 0) -> None:
         self.heard, self.seq = text, seq
@@ -3186,7 +3240,7 @@ def main() -> None:
                     help="don't restart the program automatically if it crashes")
     ap.add_argument("--supervised-by", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--start-awake", action="store_true")
-    ap.add_argument("--corner", choices=StatusPill.CORNERS, default="bottom-right",
+    ap.add_argument("--corner", choices=StatusPill.CORNERS, default="top-left",
                     help="screen corner the status box starts in (the arrow button cycles through all four)")
     ap.add_argument("--no-hotkey", action="store_true",
                     help="disable the Ctrl + Left-Windows listen/sleep toggle")
@@ -3297,7 +3351,7 @@ def main() -> None:
 
     ctl = Controller(screen, mouse, overlay, on_state=on_state, keyboard=keyboard,
                      media=None if args.no_media else media_dev, on_reload=reload_everything,
-                     windows=window)
+                     windows=window, on_note=lambda text: pill.flash(text))
     if args.start_awake:
         ctl.handle("start")
 

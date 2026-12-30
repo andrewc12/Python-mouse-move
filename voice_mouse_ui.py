@@ -307,7 +307,7 @@ class StatusPill:
 
     CORNERS = CORNERS
 
-    def __init__(self, root, screen: Region, corner: str = "bottom-right"):
+    def __init__(self, root, screen: Region, corner: str = "top-left"):
         import tkinter as tk
         import tkinter.font as tkfont
         self.corner = corner                  # which screen corner the box sits in
@@ -469,6 +469,24 @@ class StatusPill:
         if self._hint_job is not None:                      # restart the hint timer on every change
             self.win.after_cancel(self._hint_job)
         self._hint_job = self.win.after(int(self.HINT_SECONDS * 1000), self._hide_hint)
+        self._draw()
+
+    FLASH_SECONDS = 8
+
+    def flash(self, text: str) -> None:
+        """Pop up a short note (e.g. '47 minutes left') even if the box is hidden by the lock; it goes
+        away again FLASH_SECONDS later while still locked."""
+        self.label_text = f"{self.COLORS[self.state][1]} - {text[:80]}"
+        if self._hint_job is not None:
+            self.win.after_cancel(self._hint_job)
+        self._hint_job = self.win.after(int(self.HINT_SECONDS * 1000), self._hide_hint)
+        if self.state == LOCKED:
+            if self._lock_job is not None:
+                self.win.after_cancel(self._lock_job)
+            self._lock_deadline = time.monotonic() + self.FLASH_SECONDS
+            self._lock_job = self.win.after(int(self.FLASH_SECONDS * 1000), self._hide_locked)
+            if self.hidden:
+                self._reveal()
         self._draw()
 
     def tick(self) -> None:
