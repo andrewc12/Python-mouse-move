@@ -339,7 +339,13 @@ _KEY_WORDS = (set(SPOKEN_KEYS) | set(LETTER_WORDS) | set(MODIFIERS) | set(UNITS)
               | {w for phrase in SYMBOL_KEYS for w in phrase})
 
 WAKE_GRAMMAR = ["start listening", "[unk]"]
-LOCKED_GRAMMAR = [" ".join(UNLOCK_WORDS), "[unk]"]      # all the recogniser can hear while locked
+# While locked the recogniser knows the unlock phrase plus every digit word (0-9) as decoys, so a
+# stray "three" or "one two three five" is heard as itself and rejected, instead of being squeezed
+# into the unlock phrase. Only the exact phrase (checked strictly in validate) unlocks.
+LOCK_DIGIT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+LOCKED_GRAMMAR = ([" ".join(UNLOCK_WORDS)] + LOCK_DIGIT_WORDS + ["oh", "unlock", "lock",
+                  "one two three four", "four three two one", "one two three", "zero one two three four",
+                  "[unk]"])
 # Flat word list: only used by tests / as a reference; recognition uses the generated sentences below.
 COMMAND_GRAMMAR = list(dict.fromkeys(
     ["stop listening", "mouse grid", "move mouse", "click", "left click", "right click", "double click",

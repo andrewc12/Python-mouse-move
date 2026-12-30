@@ -1493,7 +1493,17 @@ def test_lock_is_not_available_from_sleeping_grid_or_dictation():
 def test_locked_state_has_its_own_tiny_grammar():
     st = SpeechThread.__new__(SpeechThread)
     st.open_vocab, st.flat_grammar, st.media = True, False, True
-    assert st._grammars()[LOCKED] == ["unlock one two three four", "[unk]"]
+    g = st._grammars()[LOCKED]
+    assert "unlock one two three four" in g and "[unk]" in g
+    for w in ("zero one two three four five six seven eight nine".split()):
+        assert w in g, w                       # every digit is a decoy the recogniser can hear
+    for decoy in ("one", "zero", "nine", "one two three four", "unlock one two three five",
+                  "unlock one two three four five"):
+        assert validate(decoy, LOCKED) is None, decoy
+    c, m, o = _awake(); c.handle("lock")
+    for d in "0123456789":
+        c.handle(d)
+    assert c.state == LOCKED
     assert "lock one two three four" in AWAKE_SENTENCES
 
 
