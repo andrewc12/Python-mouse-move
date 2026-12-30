@@ -1,18 +1,10 @@
-"""Console window switcher for Windows (uses pywin32).
+"""Simple console window switcher for Windows (uses pywin32).
 
 Install:  pip install pywin32
 
-Lists the windows you can Alt+Tab to, numbered. Press a number to switch.
-
-Keys:
-  1-9 ...... switch to that window (for 10+ windows, type the number; it
-             switches as soon as it's unambiguous, or press Enter)
-  r ........ refresh the list
-  q / Esc .. quit
+Prints a numbered list of windows, then asks which one to switch to.
+Type a number and press Enter. Type q to quit (or just press Enter to refresh).
 """
-import msvcrt
-import os
-
 import pywintypes
 import win32api
 import win32con
@@ -58,74 +50,28 @@ def switch_to(hwnd):
     try:
         win32gui.SetForegroundWindow(hwnd)
     except pywintypes.error:
-        pass  # window closed or refused focus
-
-
-def draw(windows, typed=""):
-    os.system("cls")
-    print("Switch to window  (r = refresh, q/Esc = quit)\n")
-    width = len(str(len(windows)))
-    for i, (_, title) in enumerate(windows, start=1):
-        print(f"  {i:>{width}}. {title}")
-    print()
-    if len(windows) > 9:
-        print(f"Number: {typed}", end="", flush=True)
-    else:
-        print("Press a number: ", end="", flush=True)
+        print("Couldn't switch to that window (it may have closed).")
 
 
 def main():
-    windows = list_windows()
-    typed = ""
-    draw(windows, typed)
-
     while True:
-        ch = msvcrt.getwch()
+        windows = list_windows()
 
-        # Arrow/function keys send a two-char sequence; swallow the second.
-        if ch in ("\x00", "\xe0"):
-            msvcrt.getwch()
+        print()
+        for i, (_, title) in enumerate(windows, start=1):
+            print(f"{i}. {title}")
+        print()
+
+        choice = input("Enter a number to switch (q to quit, Enter to refresh): ").strip()
+
+        if choice.lower() == "q":
+            break
+        if not choice:
             continue
-
-        if ch in ("q", "Q", "\x1b"):
-            os.system("cls")
-            return
-
-        if ch in ("r", "R"):
-            windows = list_windows()
-            typed = ""
-            draw(windows, typed)
-            continue
-
-        if ch == "\b":
-            typed = typed[:-1]
-            draw(windows, typed)
-            continue
-
-        if ch.isdigit():
-            typed += ch
-            n = int(typed)
-            count = len(windows)
-            # Switch immediately once no longer number could still match.
-            if 1 <= n <= count and n * 10 > count:
-                switch_to(windows[n - 1][0])
-                typed = ""
-                windows = list_windows()
-                draw(windows, typed)
-            elif n > count or n == 0:
-                typed = ""
-                draw(windows, typed)
-            else:
-                draw(windows, typed)
-            continue
-
-        if ch == "\r" and typed:
-            n = int(typed)
-            if 1 <= n <= len(windows):
-                switch_to(windows[n - 1][0])
-            typed = ""
-            windows = list_windows()
-            draw(windows, typed)
+        if choice.isdigit() and 1 <= int(choice) <= len(windows):
+            switch_to(windows[int(choice) - 1][0])
+        else:
+            print("Invalid choice.")
 
 
 if __name__ == "__main__":
