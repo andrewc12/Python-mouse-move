@@ -69,6 +69,86 @@ def raise_topmost(widget) -> None:
     u.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, FLAGS)
 
 
+def _win32():
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    u.GetAncestor.restype = wintypes.HWND
+    u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    return u, wintypes
+
+
+LWA_COLORKEY, LWA_ALPHA = 0x1, 0x2
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x10, 0x20
+
+
+def apply_window_style(widget, clickable: bool, colorkey: tuple[int, int, int] | None = None,
+                       alpha: float | None = None) -> int:
+    """Set the window's extended style (layered, tool window, never activated, and click-through unless
+    `clickable`) AND re-apply its see-through setting (a colour that is invisible, or an overall opacity)
+    with Windows itself, then tell Windows the frame changed. Tk applies its own -transparentcolor / -alpha
+    when it first creates the window; doing it again here, after the window is on screen, does not depend
+    on what order Tk and this code ran in. Returns the window handle."""
+    import ctypes
+    u, wt = _win32()
+    u.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    u.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, wt.LONG]
+    u.GetWindowLongW.restype = u.SetWindowLongW.restype = wt.LONG
+    u.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.DWORD, wt.BYTE, wt.DWORD]
+    widget.update_idletasks()
+    hwnd = u.GetAncestor(widget.winfo_id(), 2)           # GA_ROOT
+    GWL_EXSTYLE = -20
+    extra = 0x80000 | 0x80 | 0x08000000                  # LAYERED | TOOLWINDOW | NOACTIVATE
+    if not clickable:
+        extra |= 0x20                                    # TRANSPARENT (click-through)
+    u.SetWindowLongW(hwnd, GWL_EXSTYLE, u.GetWindowLongW(hwnd, GWL_EXSTYLE) | extra)
+    flags, key, a = 0, 0, 255
+    if colorkey is not None:
+        flags |= LWA_COLORKEY
+        key = colorkey[0] | colorkey[1] << 8 | colorkey[2] << 16          # COLORREF is 0x00BBGGRR
+    if alpha is not None:
+        flags |= LWA_ALPHA
+        a = max(0, min(255, int(round(alpha * 255))))
+    if flags:
+        u.SetLayeredWindowAttributes(hwnd, key, a, flags)
+    u.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    return hwnd
+
+
+def describe_display() -> str:
+    """One line for the log: the screen size Windows reports to this process, its DPI and DPI awareness.
+    (A mismatch between this program and the hands here is the classic cause of windows in the wrong place.)"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        awareness = ctypes.c_int(-1)
+        try:
+            ctypes.windll.shcore.GetProcessDpiAwareness(0, ctypes.byref(awareness))
+        except Exception:
+            pass
+        dpi = u.GetDpiForSystem() if hasattr(u, "GetDpiForSystem") else 0
+        return (f"screen {u.GetSystemMetrics(0)}x{u.GetSystemMetrics(1)}, system DPI {dpi}, "
+                f"DPI awareness {awareness.value} (0 none, 1 system, 2 per-monitor)")
+    except Exception as e:
+        return f"display info unavailable ({e})"
+
+
+def force_rect(widget, x: int, y: int, w: int | None = None, h: int | None = None) -> tuple[int, int, int, int]:
+    """Put the window at exactly this screen rectangle (physical pixels) using Windows directly, whatever
+    Tk believes its geometry is, and show it without activating it. Returns the rectangle Windows reports."""
+    import ctypes
+    u, wt = _win32()
+    hwnd = u.GetAncestor(widget.winfo_id(), 2)
+    rc = wt.RECT()
+    u.GetWindowRect(hwnd, ctypes.byref(rc))
+    w = int(w) if w else rc.right - rc.left
+    h = int(h) if h else rc.bottom - rc.top
+    SWP_SHOWWINDOW = 0x40
+    u.SetWindowPos(hwnd, 0, int(x), int(y), w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+    u.GetWindowRect(hwnd, ctypes.byref(rc))
+    return rc.left, rc.top, rc.right, rc.bottom
+
+
 # SHQueryUserNotificationState values: 2 = a full-screen app is running (Do Not Disturb kicks in),
 # 3 = a Direct3D full-screen app is running.
 BUSY_STATES = (2, 3)
@@ -112,6 +192,9 @@ class Overlay:
         # area. Stopping `inset` pixel(s) short of the bottom edge avoids that, and is not noticeable.
         self.inset = max(0, int(inset))
         self.adapt = adapt                    # grow the inset if Windows still thinks it is full-screen
+        self.hard = False                     # True in the hands process: also place / style the window with Win32 directly
+        self.report = print
+        self._reports_left = 3                # how many times to log the rectangle (always when it is wrong)
         self._apply_geometry()
         self.win.attributes("-topmost", True)
         self.win.attributes("-transparentcolor", self.KEY)
@@ -125,6 +208,19 @@ class Overlay:
     def _apply_geometry(self) -> None:
         s = self.screen
         self.win.geometry(f"{int(s.w) - self.inset}x{int(s.h) - self.inset}+{int(s.x)}+{int(s.y)}")
+        if self.hard and self.shown:
+            self._harden()
+
+    def _harden(self) -> None:
+        """Hands process: style, see-through colour and rectangle set through Windows itself (see
+        apply_window_style / force_rect), and what Windows ended up with is written to the log."""
+        s = self.screen
+        want = (int(s.x), int(s.y), int(s.x) + int(s.w) - self.inset, int(s.y) + int(s.h) - self.inset)
+        apply_window_style(self.win, clickable=False, colorkey=(0x01, 0x02, 0x03))
+        got = force_rect(self.win, want[0], want[1], int(s.w) - self.inset, int(s.h) - self.inset)
+        if got != want or self._reports_left > 0:
+            self._reports_left -= 1
+            self.report(f"ui: grid window wanted {want}, Windows has {got}" + ("" if got == want else "  <-- DIFFERENT"))
 
     def _check_notification_state(self, tries_left: int) -> None:
         """Windows decides asynchronously whether a full-screen app is running. If it has just
@@ -184,6 +280,8 @@ class Overlay:
         self.win.attributes("-topmost", True)
         first_time = not self.shown
         self.shown = True
+        if self.hard:
+            self._harden()
         raise_topmost(self.win)
         if first_time and self.adapt:
             self.win.after(300, self._check_notification_state, 5)
@@ -233,6 +331,9 @@ class StatusPill:
         self._last_click = 0.0
         self._arrow_x0 = 0
         self.win.bind("<Button-1>", self._clicked)
+        self.hard = False                     # True in the hands process: place / style with Win32 directly
+        self.report = print
+        self._first_report = False
         self._hint_job = self._heard_job = None
         self._heard_seq = -1
         self.set(SLEEPING)
@@ -327,6 +428,22 @@ class StatusPill:
         x = 16 if "left" in self.corner else self.screen.w - w - 16
         y = 16 if "top" in self.corner else self.screen.h - h - 56      # 56 clears the taskbar
         self.win.geometry(f"+{int(x)}+{int(y)}")
+        if self.hard:
+            self._harden(int(x), int(y), int(w), int(h))
+
+    def _harden(self, x: int, y: int, w: int, h: int) -> None:
+        got = force_rect(self.win, x, y, w, h)
+        first, self._first_report = self._first_report, False
+        if first or got[:2] != (x, y):
+            self.report(f"ui: status box wanted {(x, y, x + w, y + h)}, Windows has {got}"
+                        + ("" if got[:2] == (x, y) else "  <-- DIFFERENT"))
+
+    def harden(self) -> None:
+        """Hands process: re-apply the style and opacity through Windows and fix the position."""
+        self.hard = True
+        self._first_report = True
+        apply_window_style(self.win, clickable=True, alpha=0.85)
+        self._place()
 
     # ---- state / text ----------------------------------------------------------
     def set(self, state: str) -> None:

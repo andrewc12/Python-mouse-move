@@ -775,6 +775,126 @@ def test_spawn_mode_starts_the_real_copy_and_exits():
             sys.stdout, sys.stderr = old_io
 
 
+class FakeUser32:
+    """Stands in for ctypes.windll.user32: remembers calls and keeps one window rectangle."""
+    def __init__(self, clamp=None):
+        self.calls, self.rect, self.exstyle, self.clamp = [], [0, 0, 100, 50], 0x100, clamp
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        fake = self
+
+        class Fn:
+            argtypes = restype = None
+
+            def __call__(self, *args):
+                return fake.call(name, *args)
+        fn = Fn()
+        setattr(self, name, fn)                  # later attribute reads (and argtypes assignments) hit the same object
+        return fn
+
+    def call(self, name, *a):
+        self.calls.append((name, *[x for x in a if not hasattr(x, "_obj")]))
+        if name == "GetAncestor":
+            return 777
+        if name == "GetWindowLongW":
+            return self.exstyle
+        if name == "SetWindowLongW":
+            self.exstyle = a[2]
+            return 0
+        if name == "GetWindowRect":
+            rc = a[1]._obj
+            rc.left, rc.top, rc.right, rc.bottom = self.rect
+            return 1
+        if name == "SetWindowPos":
+            x, y, w, h = a[2:6]
+            if not a[6] & 0x1 and not a[6] & 0x2:                 # moved / sized
+                if self.clamp:
+                    x, y, w, h = self.clamp(x, y, w, h)
+                self.rect = [x, y, x + w, y + h]
+            return 1
+        return 1
+
+    def named(self, name):
+        return [c for c in self.calls if c[0] == name]
+
+
+class FakeWidget:
+    def update_idletasks(self): pass
+    def winfo_id(self): return 555
+
+
+def with_fake_windows(fake, fn):
+    import ctypes
+    from types import SimpleNamespace
+    had = hasattr(ctypes, "windll")
+    old = getattr(ctypes, "windll", None)
+    ctypes.windll = SimpleNamespace(user32=fake)
+    try:
+        return fn()
+    finally:
+        if had:
+            ctypes.windll = old
+        else:
+            del ctypes.windll
+
+
+def test_ui_style_is_applied_through_windows_after_the_window_exists():
+    import voice_mouse_ui as UI
+    fake = FakeUser32()
+    hwnd = with_fake_windows(fake, lambda: UI.apply_window_style(FakeWidget(), clickable=False, colorkey=(1, 2, 3)))
+    assert hwnd == 777
+    assert fake.named("SetWindowLongW")[0][3] == 0x100 | 0x80000 | 0x80 | 0x08000000 | 0x20     # + click-through
+    assert fake.named("SetLayeredWindowAttributes") == [("SetLayeredWindowAttributes", 777, 0x030201, 255, 1)]   # colour key
+    flags = fake.named("SetWindowPos")[-1][-1]
+    assert flags & UI.SWP_FRAMECHANGED and flags & UI.SWP_NOMOVE and flags & UI.SWP_NOACTIVATE
+    order = [c[0] for c in fake.calls]
+    assert order.index("SetWindowLongW") < order.index("SetLayeredWindowAttributes") < order.index("SetWindowPos")
+
+    fake = FakeUser32()
+    with_fake_windows(fake, lambda: UI.apply_window_style(FakeWidget(), clickable=True, alpha=0.85))
+    assert fake.named("SetWindowLongW")[0][3] & 0x20 == 0                                      # clickable: not click-through
+    assert fake.named("SetLayeredWindowAttributes") == [("SetLayeredWindowAttributes", 777, 0, 217, 2)]   # 85% opacity
+
+
+def test_ui_force_rect_places_the_window_exactly_and_reports_what_windows_did():
+    import voice_mouse_ui as UI
+    fake = FakeUser32()
+    assert with_fake_windows(fake, lambda: UI.force_rect(FakeWidget(), 1500, 900, 300, 40)) == (1500, 900, 1800, 940)
+    assert fake.named("SetWindowPos")[-1][-1] & 0x40                                            # shown, not activated
+    keep = FakeUser32()                                                                          # no size given: keep current
+    assert with_fake_windows(keep, lambda: UI.force_rect(FakeWidget(), 5, 6)) == (5, 6, 105, 56)
+
+
+def test_hands_windows_log_when_windows_puts_them_somewhere_else():
+    import voice_mouse_ui as UI
+    lines = []
+    o = UI.Overlay.__new__(UI.Overlay)
+    o.win, o.screen, o.inset, o.report, o._reports_left = FakeWidget(), UI.Region(0, 0, 1920, 1080), 1, lines.append, 3
+    with_fake_windows(FakeUser32(), lambda: o._harden())
+    assert lines == ["ui: grid window wanted (0, 0, 1919, 1079), Windows has (0, 0, 1919, 1079)"]
+    lines.clear()
+    o._reports_left = 0                                                                          # normally quiet ...
+    with_fake_windows(FakeUser32(), lambda: o._harden())
+    assert lines == []
+    with_fake_windows(FakeUser32(clamp=lambda x, y, w, h: (x, y, 800, 600)), lambda: o._harden())
+    assert len(lines) == 1 and "DIFFERENT" in lines[0]                                           # ... but never when wrong
+
+    p = UI.StatusPill.__new__(UI.StatusPill)
+    p.win, p.report, p._first_report = FakeWidget(), lines.append, True
+    lines.clear()
+    with_fake_windows(FakeUser32(), lambda: p._harden(1600, 1000, 300, 40))
+    assert lines and "wanted (1600, 1000, 1900, 1040)" in lines[0] and "DIFFERENT" not in lines[0]
+
+
+def test_hands_do_not_start_hidden():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("install_hands.ps1", "diagnose_hands.ps1"):
+        text = open(os.path.join(here, name), encoding="utf-8").read()
+        assert "Start-Process" in text and "-Verb Open -WindowStyle Hidden" not in text, name   # a hidden start is inherited by the first window
+
+
 def _run_all(only=()):
     tests = [(n, f) for n, f in sorted(globals().items(), key=lambda kv: getattr(kv[1], "__code__", None) and kv[1].__code__.co_firstlineno or 0)
              if n.startswith("test_") and callable(f) and (not only or any(w in n for w in only))]

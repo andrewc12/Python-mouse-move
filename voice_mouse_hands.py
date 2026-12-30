@@ -481,6 +481,15 @@ class UiHost:
                 w.win.destroy()
         self.keep_on_top = o["keep_on_top"]
         self.overlay, self.pill = self.make_overlay(o), self.make_pill(o)
+        if hasattr(self.overlay, "hard"):
+            self.overlay.hard = True                       # place and style the windows with Win32 directly too
+        if hasattr(self.pill, "harden"):
+            self.pill.harden()
+        try:
+            from voice_mouse_ui import describe_display
+            print(f"ui: windows created; {describe_display()}")
+        except Exception as e:
+            print(f"ui: {e}")
         self.pill.on_click = lambda: self._event("click")
         self.options = o
 

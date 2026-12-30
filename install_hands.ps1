@@ -68,7 +68,7 @@ Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) 'Voice Mouse ha
 # "requires elevation", error 740). PowerShell asks the shell to open it instead, which goes through Windows'
 # application-launch service; that service also creates the process outside the task, so the task ending cannot
 # take the hands with it. --spawn then makes the hands start their long-lived copy and exit.
-$launch = "Start-Process -FilePath '$exe' -ArgumentList '--spawn' -Verb Open -WindowStyle Hidden"
+$launch = "Start-Process -FilePath '$exe' -ArgumentList '--spawn' -Verb Open"
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $dst `
     -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "' + $launch + '"')
 $logon = New-ScheduledTaskTrigger -AtLogOn -User $user

@@ -54,7 +54,7 @@ Get-WinEvent -FilterHashtable @{LogName = 'Application'; ProviderName = 'Applica
 if ((Test-Path $exe) -and -not (Test-Path $tokenFile)) {
     Section 'Trying to start it by hand (the same way the task does)'
     try {
-        Start-Process -FilePath $exe -ArgumentList '--spawn' -Verb Open -WindowStyle Hidden -ErrorAction Stop
+        Start-Process -FilePath $exe -ArgumentList '--spawn' -Verb Open -ErrorAction Stop
         for ($i = 0; $i -lt 15 -and -not (Test-Path $tokenFile); $i++) { Start-Sleep -Seconds 1 }
         Write-Host 'started and published its token file:', (Test-Path $tokenFile)
     } catch { Write-Host 'Start-Process failed:', $_.Exception.Message -ForegroundColor Red }
