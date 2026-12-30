@@ -3343,6 +3343,8 @@ def main() -> None:
     def meter_poll():
         pill.set_level(speech.level)
         pill.set_heard(speech.last_heard, speech.heard_seq)
+        if hasattr(pill, "tick"):
+            pill.tick()                     # locked for 24 s: hide the status box (and keep it hidden)
         if hasattr(pill, "flush"):
             pill.flush()                    # remote status box: send the level and phrase in one message
         root.after(40, meter_poll)

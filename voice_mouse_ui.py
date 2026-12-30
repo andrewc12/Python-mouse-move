@@ -339,6 +339,7 @@ class StatusPill:
         self._hint_job = self._heard_job = None
         self._heard_seq = -1
         self._lock_job = None
+        self._lock_deadline = None
         self.hidden = False                   # True while the status box is withdrawn (locked a while)
         self.set(SLEEPING)
         make_click_through(self.win, clickable=True)   # takes clicks but never steals focus
@@ -428,6 +429,8 @@ class StatusPill:
         self._place()
 
     def _place(self) -> None:
+        if self.hidden:                   # never touch a hidden box (hard placement would show it again)
+            return
         self.win.update_idletasks()
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
         x = 16 if "left" in self.corner else self.screen.w - w - 16
@@ -459,6 +462,7 @@ class StatusPill:
             self._lock_job = None
         if self.hidden:
             self._reveal()
+        self._lock_deadline = time.monotonic() + self.LOCK_HIDE_SECONDS if state == LOCKED else None
         if state == LOCKED:                                 # a locked box goes away after a while
             self._lock_job = self.win.after(int(self.LOCK_HIDE_SECONDS * 1000), self._hide_locked)
         self.label_text = f"{name} - {hint}"
@@ -466,6 +470,18 @@ class StatusPill:
             self.win.after_cancel(self._hint_job)
         self._hint_job = self.win.after(int(self.HINT_SECONDS * 1000), self._hide_hint)
         self._draw()
+
+    def tick(self) -> None:
+        """Called many times a second. While LOCKED, 24 s after locking the box is hidden, and it
+        stays hidden (re-withdrawn if anything shows it) until the state leaves LOCKED."""
+        if self.state == LOCKED:
+            if not self.hidden:
+                if self._lock_deadline is not None and time.monotonic() >= self._lock_deadline:
+                    self._hide_locked()
+            elif self.win.winfo_ismapped():
+                self.win.withdraw()
+        elif self.hidden:
+            self._reveal()
 
     def _hide_locked(self) -> None:
         self._lock_job = None
@@ -480,8 +496,7 @@ class StatusPill:
         self.hidden = False
         self.win.deiconify()
         raise_topmost(self.win)
-        if self.hard:
-            self._place()
+        self._place()
 
     def _hide_hint(self) -> None:
         """Shrink 'Listening - "mouse grid" or ...' to just 'Listening' once it has been read."""

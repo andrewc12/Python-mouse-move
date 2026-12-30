@@ -461,9 +461,11 @@ class UiHost:
                 done.set()
         with self.lock:
             fields, self.pending = self.pending, {}
-        if fields and self.pill is not None:
+        if self.pill is not None:
             try:
-                self._apply_pill(fields)
+                if fields:
+                    self._apply_pill(fields)
+                self.pill.tick()
             except Exception as e:
                 print(f"ui error: {type(e).__name__}: {e}")
 

@@ -1157,6 +1157,9 @@ def test_locked_status_box_disappears_after_24_seconds_and_returns_on_unlock():
     p.win, p.hard, p.hidden, p._lock_job, p._hint_job = Win(), False, False, None, None
     p.heard_text, p._heard_seq, p._heard_job = "", -1, None
     p._draw = lambda: None
+    p._place = lambda: None
+    p._lock_deadline = None
+    p.win.winfo_ismapped = lambda: p.win.shown
     saved = UI.raise_topmost; UI.raise_topmost = lambda w: None
     try:
         p.set(LOCKED)
@@ -1172,6 +1175,20 @@ def test_locked_status_box_disappears_after_24_seconds_and_returns_on_unlock():
         p.set(AWAKE); assert p.win.shown
         p.set(LOCKED); p.set(AWAKE)                        # unlocked before 24 s: nothing to hide later
         assert p._lock_job is None
+        # tick(): the polled path, independent of Tk timers. Exactly 24 s after locking it hides, and
+        # if anything shows the box again while locked it is hidden again.
+        clock = [1000.0]
+        real = UI.time.monotonic
+        UI.time.monotonic = lambda: clock[0]
+        try:
+            p.set(LOCKED)
+            clock[0] += 23.9; p.tick(); assert not p.hidden and p.win.shown
+            clock[0] += 0.2; p.tick(); assert p.hidden and not p.win.shown
+            p.win.shown = True; p.tick(); assert not p.win.shown      # shown by something else: re-hidden
+            clock[0] += 500; p.tick(); assert p.hidden                 # no matter how long
+            p.set(AWAKE); assert p.win.shown and not p.hidden
+        finally:
+            UI.time.monotonic = real
     finally:
         UI.raise_topmost = saved
 
