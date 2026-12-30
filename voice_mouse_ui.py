@@ -471,9 +471,8 @@ class StatusPill:
         self._lock_job = None
         if self.state != LOCKED:
             return
-        if self.heard_text:                                 # still showing what it heard (e.g. a wrong
-            self._lock_job = self.win.after(1000, self._hide_locked)    # unlock code): hide once that clears
-            return
+        # Hidden stays hidden: a rejected unlock code (set_heard) is drawn but never reveals the box;
+        # only leaving LOCKED (set) does.
         self.hidden = True
         self.win.withdraw()
 

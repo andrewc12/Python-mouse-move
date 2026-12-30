@@ -1155,7 +1155,7 @@ def test_locked_status_box_disappears_after_24_seconds_and_returns_on_unlock():
         def deiconify(self): self.shown = True
     p = object.__new__(UI.StatusPill)
     p.win, p.hard, p.hidden, p._lock_job, p._hint_job = Win(), False, False, None, None
-    p.heard_text = ""
+    p.heard_text, p._heard_seq, p._heard_job = "", -1, None
     p._draw = lambda: None
     saved = UI.raise_topmost; UI.raise_topmost = lambda w: None
     try:
@@ -1165,12 +1165,10 @@ def test_locked_status_box_disappears_after_24_seconds_and_returns_on_unlock():
         assert p.hidden and not p.win.shown
         p.set(AWAKE)                                       # unlock: box comes back, timer cleared
         assert not p.hidden and p.win.shown and p._lock_job is None
-        p.set(LOCKED); p.heard_text = "unlock one two three five"
-        p.win.jobs[p._lock_job][1]()                       # timer fires while a rejected code is shown
-        assert not p.hidden and p.win.shown and p._lock_job is not None
-        p.heard_text = ""
-        p.win.jobs[p._lock_job][1]()
+        p.set(LOCKED); p.win.jobs[p._lock_job][1]()
         assert p.hidden
+        p.set_heard("unlock one two three five", 1)        # a rejected unlock code must not unhide it
+        assert p.hidden and not p.win.shown
         p.set(AWAKE); assert p.win.shown
         p.set(LOCKED); p.set(AWAKE)                        # unlocked before 24 s: nothing to hide later
         assert p._lock_job is None
