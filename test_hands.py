@@ -633,7 +633,7 @@ def test_remote_pill_reports_a_lost_link_without_raising():
 
 def test_main_program_and_ui_module_share_the_same_region_and_states():
     assert VM.Region is UI.Region and VM.StatusPill is UI.StatusPill and VM.Overlay is UI.Overlay
-    assert (VM.SLEEPING, VM.AWAKE, VM.GRID, VM.DICTATE) == UI.STATES
+    assert (VM.SLEEPING, VM.AWAKE, VM.GRID, VM.DICTATE, VM.LOCKED) == UI.STATES
     assert tuple(UI.StatusPill.COLORS) == UI.STATES
 
 

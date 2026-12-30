@@ -10,8 +10,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
-SLEEPING, AWAKE, GRID, DICTATE = "sleeping", "awake", "grid", "dictating"
-STATES = (SLEEPING, AWAKE, GRID, DICTATE)
+SLEEPING, AWAKE, GRID, DICTATE, LOCKED = "sleeping", "awake", "grid", "dictating", "locked"
+STATES = (SLEEPING, AWAKE, GRID, DICTATE, LOCKED)
 
 
 @dataclass(frozen=True)
@@ -294,7 +294,8 @@ class StatusPill:
     COLORS = {SLEEPING: ("#444444", "Sleeping", "say \"start listening\""),
               AWAKE: ("#1e8e3e", "Listening", "\"mouse grid\", \"press ...\" or \"dictate\""),
               GRID: ("#c5221f", "Grid", "say 1-9, back, mark, cancel"),
-              DICTATE: ("#1a5fb4", "Dictating", "just talk; go quiet to stop")}
+              DICTATE: ("#1a5fb4", "Dictating", "just talk; go quiet to stop"),
+              LOCKED: ("#8a5a00", "Locked", "say \"unlock one two three four\"")}
     METER_W, METER_H = 90, 10
     HINT_SECONDS = 6          # how long the hint / last-heard phrase stay visible
     PAD = 8                   # spacing between every element and around the edge

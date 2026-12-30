@@ -561,7 +561,7 @@ def test_next_state_matches_controller():
 def test_per_state_grammars():
     assert AWAKE_GRAMMAR_G.first == {"click", "left", "right", "double", "mouse", "page", "press",
                                      "scroll", "stop", "media", "super", "minimize", "maximize", "restore",
-                                     "control", "alt", "shift", "start", "dictate"}, AWAKE_GRAMMAR_G.first
+                                     "control", "alt", "shift", "start", "dictate", "lock"}, AWAKE_GRAMMAR_G.first
     assert {"five", "mark", "cancel", "back", "move"} <= GRID_GRAMMAR_G.first
     assert not ({"five", "mark", "cancel", "back", "move"} & AWAKE_GRAMMAR_G.first)
     assert "start" not in GRID_GRAMMAR_G.first          # awake may start "start menu", but never "start listening"
@@ -1042,7 +1042,7 @@ def test_recognisers_are_built_for_every_state_and_fall_back_to_serial():
         def SetWords(self, v): pass
         def SetMaxAlternatives(self, n): pass
     recs = st._build_recognisers(object(), R)
-    assert set(recs) == {SLEEPING, AWAKE, GRID} and len(made) == 3
+    assert set(recs) == {SLEEPING, AWAKE, GRID, LOCKED} and len(made) == 4
     calls = []
     class Flaky(R):
         def __init__(self, model, rate, grammar=None):
@@ -1141,7 +1141,7 @@ def test_dictate_without_an_engine_and_in_the_grid():
 
 def test_pill_has_a_dictating_look():
     assert StatusPill.COLORS[DICTATE][1] == "Dictating" and "dictate" in StatusPill.COLORS[AWAKE][2]
-    assert set(StatusPill.COLORS) == {SLEEPING, AWAKE, GRID, DICTATE}
+    assert set(StatusPill.COLORS) == {SLEEPING, AWAKE, GRID, DICTATE, LOCKED}
 
 
 def test_reframer_recuts_blocks_into_frames():
@@ -1439,6 +1439,70 @@ def test_crash_hook_exits_only_when_the_speech_thread_dies():
         assert exits == [1]                                                               # speech thread: restart the program
     finally:
         threading.excepthook, sys.stderr = saved_hook, saved_err
+
+
+# ---- lock ("lock one two three four" / "unlock one two three four") -----------------------------------
+def _awake():
+    c, m, o = make()
+    c.handle("start")
+    return c, m, o
+
+
+def test_lock_must_be_the_whole_utterance_and_only_when_awake():
+    assert validate("lock one two three four", AWAKE) == ["lock"]
+    for bad in ("lock one two three", "lock one two three four click", "click lock one two three four",
+                "lock one two three four lock one two three four", "lock", "lock one two three four five"):
+        assert validate(bad, AWAKE) is None, bad
+    assert validate("lock one two three four", SLEEPING) is None
+    assert validate("lock one two three four", GRID) is None
+    assert validate("lock one two three four", LOCKED) is None
+
+
+def test_unlock_is_the_only_thing_valid_while_locked():
+    assert validate("unlock one two three four", LOCKED) == ["unlock"]
+    for bad in ("unlock one two three", "unlock one two three four click", "start listening",
+                "stop listening", "click", "mouse grid", "dictate", "super secret dev menu reload",
+                "press enter", "one", "lock one two three four"):
+        assert validate(bad, LOCKED) is None, bad
+    for st in (SLEEPING, AWAKE, GRID, DICTATE):
+        assert validate("unlock one two three four", st) is None
+    assert ALLOWED[LOCKED] == {"unlock"}
+
+
+def test_lock_and_unlock_change_state_and_nothing_else_works_while_locked():
+    c, m, o = _awake()
+    c.handle("lock")
+    assert c.state == LOCKED
+    for cmd in ("start", "stop", "grid", "left", "dictate", "reload", "1", "listen", "lock",
+                KeyPress((Chord((), "enter", 1),)), Scroll("down", 5), Media("play_pause")):
+        c.handle(cmd)
+        assert c.state == LOCKED, cmd
+    assert not m.log and not o.visible
+    c.handle("unlock")
+    assert c.state == AWAKE
+
+
+def test_lock_is_not_available_from_sleeping_grid_or_dictation():
+    c, m, o = make()
+    c.handle("lock")
+    assert c.state == SLEEPING
+    c.handle("start"); c.handle("grid"); c.handle("lock")
+    assert c.state == GRID
+
+
+def test_locked_state_has_its_own_tiny_grammar():
+    st = SpeechThread.__new__(SpeechThread)
+    st.open_vocab, st.flat_grammar, st.media = True, False, True
+    assert st._grammars()[LOCKED] == ["unlock one two three four", "[unk]"]
+    assert "lock one two three four" in AWAKE_SENTENCES
+
+
+def test_lenient_mode_still_refuses_lock_inside_a_longer_utterance():
+    st = SpeechThread.__new__(SpeechThread)
+    st.lenient, st.word_conf, st.media = True, 0.0, True
+    assert st._commands("lock one two three four", [], AWAKE) == ["lock"]
+    assert st._commands("click lock one two three four", [], AWAKE) is None
+    assert st._commands("click", [], LOCKED) is None
 
 
 def _run_all(only=()):

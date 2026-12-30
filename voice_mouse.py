@@ -186,7 +186,7 @@ import zipfile
 from dataclasses import dataclass
 
 from voice_mouse_ui import (   # the grid overlay, status box and screen geometry (Tk, standard library only)
-    AWAKE, BUSY_STATES, CORNERS, DICTATE, GRID, MAX_INSET, SLEEPING, Overlay, Region, StatusPill, make_click_through,
+    AWAKE, BUSY_STATES, CORNERS, DICTATE, GRID, LOCKED, MAX_INSET, SLEEPING, Overlay, Region, StatusPill, make_click_through,
     next_inset, notification_state, primary_screen, raise_topmost)
 from voice_mouse_hands import (   # the input classes and key tables live in the small elevated-capable file
     MAX_BACKSPACES, MAX_LINE, MAX_TEXT, default_token_file, read_token_file,
@@ -223,7 +223,8 @@ class CommandSpec:
     awake_only: bool = False           # its phrases are in the awake/any grammar but never the grid's
 
 
-_AW, _GR, _SL, _DI = (frozenset({AWAKE}), frozenset({GRID}), frozenset({SLEEPING}), frozenset({DICTATE}))
+_AW, _GR, _SL, _DI, _LK = (frozenset({AWAKE}), frozenset({GRID}), frozenset({SLEEPING}), frozenset({DICTATE}),
+                           frozenset({LOCKED}))
 _AG = _AW | _GR
 COMMAND_TABLE: tuple[CommandSpec, ...] = (
     CommandSpec("start", _SL, (("start", "listening"),)),
@@ -241,6 +242,10 @@ COMMAND_TABLE: tuple[CommandSpec, ...] = (
     CommandSpec("restore", _AW, (("restore", "window"),), window=True, awake_only=True),
     CommandSpec("reload", _AW, (("super", "secret", "dev", "menu", "reload"),), in_phrases=False),
     CommandSpec("dictate", _AW, (("dictate",),), awake_only=True),   # awake -> typing what you say
+    # Lock: a deliberately long phrase, and it must be the WHOLE utterance (sequence_valid). While
+    # locked nothing else is heard (own tiny grammar), and the hotkey / status box cannot unlock.
+    CommandSpec("lock", _AW, LOCK_PHRASE_T := (("lock", "one", "two", "three", "four"),)),
+    CommandSpec("unlock", _LK, (("unlock", "one", "two", "three", "four"),)),
     CommandSpec("listen", _DI),                # end dictation, back to listening (not spoken: timeout / "stop dictation")
     CommandSpec("press", _AW),                 # no key presses in the grid
     CommandSpec("scroll", _AG),
@@ -250,6 +255,7 @@ COMMAND_TABLE: tuple[CommandSpec, ...] = (
 WINDOW_COMMANDS = {p: c.token for c in COMMAND_TABLE if c.window for p in c.phrases}
 RELOAD_PHRASE = next(c.phrases[0] for c in COMMAND_TABLE if c.token == "reload")   # -> "reload"
 # Two-word phrases first, then single words (the parser relies on that order).
+LOCK_WORDS, UNLOCK_WORDS = LOCK_PHRASE_T[0], ("unlock", "one", "two", "three", "four")
 PHRASES = {p: c.token for n in (5, 3, 2, 1) for c in COMMAND_TABLE if c.in_phrases
            for p in c.phrases if len(p) == n}
 
@@ -333,6 +339,7 @@ _KEY_WORDS = (set(SPOKEN_KEYS) | set(LETTER_WORDS) | set(MODIFIERS) | set(UNITS)
               | {w for phrase in SYMBOL_KEYS for w in phrase})
 
 WAKE_GRAMMAR = ["start listening", "[unk]"]
+LOCKED_GRAMMAR = [" ".join(UNLOCK_WORDS), "[unk]"]      # all the recogniser can hear while locked
 # Flat word list: only used by tests / as a reference; recognition uses the generated sentences below.
 COMMAND_GRAMMAR = list(dict.fromkeys(
     ["stop listening", "mouse grid", "move mouse", "click", "left click", "right click", "double click",
@@ -452,8 +459,9 @@ def build_command_grammar(mode: str = "any", media: bool = True) -> _G:
         return _plus(_alt(*common, grid_only))
     if mode == "awake":
         in_grid = _alt(*common, grid_only)              # after "mouse grid" anything may follow
-        return _plus(_alt(page, scroll, press, clicks, stop, *awake_only,
-                          _seq(mouse_grid, _opt(_plus(in_grid)))))
+        return _alt(_phrase(" ".join(LOCK_WORDS)),         # "lock ..." is only ever the whole utterance
+                    _plus(_alt(page, scroll, press, clicks, stop, *awake_only,
+                               _seq(mouse_grid, _opt(_plus(in_grid))))))
     raise ValueError(mode)
 
 
@@ -465,7 +473,7 @@ _COMMON_EXAMPLES = ["mouse grid", "page down", "page up", "scroll down", "scroll
                     "press left arrow", "stop listening"] + _CLICKS
 BASE_EXAMPLES = _COMMON_EXAMPLES + ["move mouse", "mark", "back", "cancel", "start listening"] + list(NUMBER_WORDS)
 GRID_BASE_EXAMPLES = [e for e in BASE_EXAMPLES if e != "start listening"]
-AWAKE_BASE_EXAMPLES = (list(_COMMON_EXAMPLES) + MEDIA_EXAMPLES + [" ".join(RELOAD_PHRASE)]
+AWAKE_BASE_EXAMPLES = (list(_COMMON_EXAMPLES) + [" ".join(LOCK_WORDS)] + MEDIA_EXAMPLES + [" ".join(RELOAD_PHRASE)]
                        + [" ".join(k) for k in WINDOW_COMMANDS] + ["press context menu", "start menu", "dictate"])
 
 
@@ -801,6 +809,11 @@ def parse_commands(text, min_word_conf: float = 0.0, strict: bool = False, media
             else:
                 bad = True
             continue
+        long = next((n for n in (5, 3) if tuple(words[i:i + n]) in PHRASES), None)
+        if long:                                            # lock / unlock: whole phrase or nothing
+            out.append(PHRASES[tuple(words[i:i + long])])
+            i += long
+            continue
         two = tuple(words[i:i + 2])
         if len(two) == 2 and two in PHRASES:
             out.append(PHRASES[two])
@@ -887,7 +900,7 @@ class GridNavigator:
 # the boundary, e.g. "mouse grid five"), but they are listed separately here because these sets are
 # read in execution order, after the state has actually advanced.
 ALLOWED: dict[str, set] = {st: {c.token for c in COMMAND_TABLE if st in c.states}
-                    for st in (SLEEPING, AWAKE, GRID, DICTATE)}
+                    for st in (SLEEPING, AWAKE, GRID, DICTATE, LOCKED)}
 
 
 def command_token(cmd) -> str:
@@ -909,8 +922,11 @@ def next_state(state: str, token: str) -> str:
         return SLEEPING
     if state == SLEEPING:
         return AWAKE if token == "start" else state
+    if state == LOCKED:
+        return AWAKE if token == "unlock" else state
     if state == AWAKE:
-        return GRID if token == "grid" else DICTATE if token == "dictate" else state
+        return (GRID if token == "grid" else DICTATE if token == "dictate"
+                else LOCKED if token == "lock" else state)
     if state == DICTATE:
         return AWAKE if token == "listen" else state
     return AWAKE if token in ("left", "right", "double", "move", "cancel") else state   # GRID
@@ -920,6 +936,8 @@ def sequence_valid(cmds: list, state: str) -> bool:
     """Can this command sequence be said starting in `state`? Uses ALLOWED and next_state, so
     grid words only count inside the grid (or right after "mouse grid"), "start listening" only
     when asleep, nothing but "start" while asleep, and so on."""
+    if any(c in ("lock", "unlock") for c in cmds) and len(cmds) != 1:
+        return False                    # lock / unlock only as the entire utterance
     for c in cmds:
         token = command_token(c)
         if token not in ALLOWED[state]:
@@ -936,7 +954,7 @@ def validate(text, state: str, min_word_conf: float = 0.0, media: bool = True):
 
 
 class Controller:
-    """State machine: SLEEPING <-> AWAKE <-> GRID. Talks to `mouse` and `overlay`."""
+    """State machine: SLEEPING <-> AWAKE <-> GRID / DICTATE / LOCKED. Talks to `mouse` and `overlay`."""
 
     def __init__(self, bounds: Region, mouse, overlay, on_state=lambda s: None, keyboard=None,
                  media=None, on_reload=None, windows=None, dictation=None):
@@ -1040,6 +1058,11 @@ class Controller:
                 self._set(AWAKE)
             return
 
+        if self.state == LOCKED:              # nothing but the unlock phrase gets this far
+            if cmd == "unlock":
+                self._set(AWAKE)
+            return
+
         if self.state == DICTATE:             # speech is going to the dictation engine, not Vosk
             if cmd == "listen":                   # timeout, or "stop dictation": back to listening
                 self._set(AWAKE)
@@ -1052,6 +1075,8 @@ class Controller:
                 self._set(SLEEPING)
             elif cmd == "dictate":
                 self._start_dictation()
+            elif cmd == "lock":
+                self._set(LOCKED)
             elif cmd == "reload":
                 self.on_reload()
             elif cmd in WINDOW_COMMANDS.values():
@@ -1356,8 +1381,11 @@ class SpeechThread(threading.Thread):
     def _commands(self, text: str, words: list, state: str):
         """The commands to run for one hypothesis, or None to ignore it."""
         src = words or text
-        if self.lenient:
-            return parse_commands(src, min_word_conf=self.word_conf, media=self.media) or None
+        if self.lenient and state != LOCKED:
+            cmds = parse_commands(src, min_word_conf=self.word_conf, media=self.media) or None
+            if cmds and "lock" in cmds and len(cmds) != 1:
+                return None             # lock is never part of a longer utterance, even leniently
+            return cmds
         return validate(src, state, self.word_conf, self.media)
 
     def _choose(self, hyps: list, state: str) -> int:
@@ -1535,7 +1563,7 @@ class SpeechThread(threading.Thread):
             if not self.media:               # same grammar without the "media ..." commands
                 awake_g = grammar_sentences(build_command_grammar("awake", media=False),
                                             base=list(_COMMON_EXAMPLES))
-        return {SLEEPING: WAKE_GRAMMAR, AWAKE: awake_g, GRID: grid_g}
+        return {SLEEPING: WAKE_GRAMMAR, AWAKE: awake_g, GRID: grid_g, LOCKED: LOCKED_GRAMMAR}
 
     def _build_recognisers(self, model, KaldiRecognizer) -> dict:
         """One recogniser per state. Each compiles its own grammar inside Vosk (C++, GIL released),
@@ -3248,7 +3276,10 @@ def main() -> None:
     def on_state(state: str) -> None:
         pill.set(state)
         was, last_state[0] = last_state[0], state
-        if state == DICTATE or (was == DICTATE and state == AWAKE):   # a beep marks each way round
+        if state == LOCKED or (was == LOCKED and state == AWAKE):     # low / high beep: locked / unlocked
+            threading.Thread(target=winsound.Beep, args=(400 if state == LOCKED else 1100, 120),
+                             daemon=True).start()
+        elif state == DICTATE or (was == DICTATE and state == AWAKE):   # a beep marks each way round
             threading.Thread(target=winsound.Beep, args=(1300 if state == DICTATE else 700, 70),
                              daemon=True).start()
 
@@ -3335,6 +3366,9 @@ def main() -> None:
     root.after(30, poll)
 
     def toggle(source: str) -> None:
+        if ctl.state == LOCKED:         # the hotkey / status box must not be a way around the lock
+            print(f"{source}: ignored, locked (say \"{' '.join(UNLOCK_WORDS)}\")")
+            return
         ctl.handle("start" if ctl.state == SLEEPING else "stop")
         awake = ctl.state != SLEEPING
         print(f"{source}: " + ("listening" if awake else "sleeping"))
