@@ -303,6 +303,7 @@ class StatusPill:
     # size (about half an x-height plus a little for capitals). Every text item - and the meter and
     # arrow - is centred on one shared line using this, so differing fonts don't look high or low.
     VISUAL_MID = 0.30
+    LOCK_HIDE_SECONDS = 24                # while locked, the status box disappears after this long
 
     CORNERS = CORNERS
 
@@ -337,6 +338,8 @@ class StatusPill:
         self._first_report = False
         self._hint_job = self._heard_job = None
         self._heard_seq = -1
+        self._lock_job = None
+        self.hidden = False                   # True while the status box is withdrawn (locked a while)
         self.set(SLEEPING)
         make_click_through(self.win, clickable=True)   # takes clicks but never steals focus
 
@@ -406,7 +409,8 @@ class StatusPill:
 
     # ---- interaction ---------------------------------------------------------
     def raise_(self) -> None:
-        raise_topmost(self.win)
+        if not self.hidden:
+            raise_topmost(self.win)
 
     def _clicked(self, event=None) -> None:
         now = time.monotonic()
@@ -450,11 +454,35 @@ class StatusPill:
     def set(self, state: str) -> None:
         _, name, hint = self.COLORS[state]
         self.state = state
+        if self._lock_job is not None:                      # leaving (or re-entering) the lock: reset
+            self.win.after_cancel(self._lock_job)
+            self._lock_job = None
+        if self.hidden:
+            self._reveal()
+        if state == LOCKED:                                 # a locked box goes away after a while
+            self._lock_job = self.win.after(int(self.LOCK_HIDE_SECONDS * 1000), self._hide_locked)
         self.label_text = f"{name} - {hint}"
         if self._hint_job is not None:                      # restart the hint timer on every change
             self.win.after_cancel(self._hint_job)
         self._hint_job = self.win.after(int(self.HINT_SECONDS * 1000), self._hide_hint)
         self._draw()
+
+    def _hide_locked(self) -> None:
+        self._lock_job = None
+        if self.state != LOCKED:
+            return
+        if self.heard_text:                                 # still showing what it heard (e.g. a wrong
+            self._lock_job = self.win.after(1000, self._hide_locked)    # unlock code): hide once that clears
+            return
+        self.hidden = True
+        self.win.withdraw()
+
+    def _reveal(self) -> None:
+        self.hidden = False
+        self.win.deiconify()
+        raise_topmost(self.win)
+        if self.hard:
+            self._place()
 
     def _hide_hint(self) -> None:
         """Shrink 'Listening - "mouse grid" or ...' to just 'Listening' once it has been read."""

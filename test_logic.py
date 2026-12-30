@@ -1144,6 +1144,40 @@ def test_pill_has_a_dictating_look():
     assert set(StatusPill.COLORS) == {SLEEPING, AWAKE, GRID, DICTATE, LOCKED}
 
 
+def test_locked_status_box_disappears_after_24_seconds_and_returns_on_unlock():
+    import voice_mouse_ui as UI
+    assert UI.StatusPill.LOCK_HIDE_SECONDS == 24
+    class Win:
+        def __init__(self): self.jobs, self.shown, self.n = {}, True, 0
+        def after(self, ms, fn): self.n += 1; self.jobs[self.n] = (ms, fn); return self.n
+        def after_cancel(self, j): self.jobs.pop(j, None)
+        def withdraw(self): self.shown = False
+        def deiconify(self): self.shown = True
+    p = object.__new__(UI.StatusPill)
+    p.win, p.hard, p.hidden, p._lock_job, p._hint_job = Win(), False, False, None, None
+    p.heard_text = ""
+    p._draw = lambda: None
+    saved = UI.raise_topmost; UI.raise_topmost = lambda w: None
+    try:
+        p.set(LOCKED)
+        assert p._lock_job is not None and p.win.jobs[p._lock_job][0] == 24000
+        p.win.jobs[p._lock_job][1]()                       # the 24 s timer fires
+        assert p.hidden and not p.win.shown
+        p.set(AWAKE)                                       # unlock: box comes back, timer cleared
+        assert not p.hidden and p.win.shown and p._lock_job is None
+        p.set(LOCKED); p.heard_text = "unlock one two three five"
+        p.win.jobs[p._lock_job][1]()                       # timer fires while a rejected code is shown
+        assert not p.hidden and p.win.shown and p._lock_job is not None
+        p.heard_text = ""
+        p.win.jobs[p._lock_job][1]()
+        assert p.hidden
+        p.set(AWAKE); assert p.win.shown
+        p.set(LOCKED); p.set(AWAKE)                        # unlocked before 24 s: nothing to hide later
+        assert p._lock_job is None
+    finally:
+        UI.raise_topmost = saved
+
+
 def test_reframer_recuts_blocks_into_frames():
     r = Reframer(960)
     assert r.push(bytes(1600)) == [bytes(960)] and len(r.buf) == 640
