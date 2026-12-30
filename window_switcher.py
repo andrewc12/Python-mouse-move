@@ -1,7 +1,8 @@
-"""Console window switcher for Windows.
+"""Console window switcher for Windows (uses pywin32).
+
+Install:  pip install pywin32
 
 Lists the windows you can Alt+Tab to, numbered. Press a number to switch.
-No third-party packages needed (uses ctypes + msvcrt).
 
 Keys:
   1-9 ...... switch to that window (for 10+ windows, type the number; it
@@ -14,81 +15,64 @@ import msvcrt
 import os
 from ctypes import wintypes
 
-user32 = ctypes.windll.user32
-dwmapi = ctypes.windll.dwmapi
+import pywintypes
+import win32api
+import win32con
+import win32gui
 
-GWL_EXSTYLE = -20
-GW_OWNER = 4
-WS_EX_TOOLWINDOW = 0x00000080
-WS_EX_APPWINDOW = 0x00040000
 DWMWA_CLOAKED = 14
-SW_RESTORE = 9
-VK_MENU = 0x12
-KEYEVENTF_KEYUP = 0x0002
 
-user32.GetWindowLongW.restype = ctypes.c_long
-user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.GetWindow.restype = wintypes.HWND
-user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
-user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.IsIconic.argtypes = [wintypes.HWND]
-user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-user32.BringWindowToTop.argtypes = [wintypes.HWND]
 
-EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+def is_cloaked(hwnd):
+    """True for windows hidden by Windows (e.g. UWP apps on other desktops).
+    pywin32 doesn't expose the DWM API, so this one check uses ctypes."""
+    cloaked = ctypes.c_int(0)
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(
+        wintypes.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+    )
+    return bool(cloaked.value)
 
 
 def is_switchable(hwnd):
     """Roughly the same rules Alt+Tab uses."""
-    if not user32.IsWindowVisible(hwnd):
+    if not win32gui.IsWindowVisible(hwnd) or is_cloaked(hwnd):
         return False
 
-    # Skip "cloaked" windows (e.g. UWP apps on other virtual desktops).
-    cloaked = ctypes.c_int(0)
-    dwmapi.DwmGetWindowAttribute(
-        hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
-    )
-    if cloaked.value:
-        return False
-
-    ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    if ex_style & WS_EX_TOOLWINDOW:
+    ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    if ex_style & win32con.WS_EX_TOOLWINDOW:
         return False
     # Owned windows (dialogs etc.) don't show in Alt+Tab unless AppWindow.
-    if user32.GetWindow(hwnd, GW_OWNER) and not (ex_style & WS_EX_APPWINDOW):
+    if win32gui.GetWindow(hwnd, win32con.GW_OWNER) and not (
+        ex_style & win32con.WS_EX_APPWINDOW
+    ):
         return False
 
-    return user32.GetWindowTextLengthW(hwnd) > 0
+    return bool(win32gui.GetWindowText(hwnd).strip())
 
 
 def list_windows():
     windows = []
 
-    def callback(hwnd, _lparam):
+    def callback(hwnd, _extra):
         if is_switchable(hwnd):
-            length = user32.GetWindowTextLengthW(hwnd)
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value.strip()
-            if title and title != "Program Manager":
+            title = win32gui.GetWindowText(hwnd).strip()
+            if title != "Program Manager":
                 windows.append((hwnd, title))
-        return True
 
-    user32.EnumWindows(EnumWindowsProc(callback), 0)
+    win32gui.EnumWindows(callback, None)
     return windows
 
 
 def switch_to(hwnd):
-    if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, SW_RESTORE)
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
     # Tapping Alt lets SetForegroundWindow succeed despite Windows' focus lock.
-    user32.keybd_event(VK_MENU, 0, 0, 0)
-    user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
-    user32.BringWindowToTop(hwnd)
-    user32.SetForegroundWindow(hwnd)
+    win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+    win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except pywintypes.error:
+        pass  # window closed or refused focus
 
 
 def draw(windows, typed=""):
