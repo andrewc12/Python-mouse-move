@@ -1,11 +1,13 @@
 @echo off
-rem Give the hands UI ACCESS, the accessibility privilege that lets the grid and status box draw above
-rem every other window (including always-on-top and administrator windows) and lets the hands click and
-rem type into administrator windows. Run build.bat first. Right-click this file -> Run as administrator, once
-rem (and again after each rebuild of the hands).
-rem What it does: makes a certificate that only this PC trusts, signs the hands with it, copies them to
-rem C:\Program Files\VoiceMouse\hands (Windows only allows UI access from there) and adds a Startup shortcut.
-rem It cannot cover the Windows lock screen, UAC prompts or exclusive full-screen games: nobody can.
+rem Install the hands with UI ACCESS and ADMINISTRATOR rights together, started by a scheduled task at every logon.
+rem   UI access      lets the grid and status box draw above every other window, including always-on-top and
+rem                  administrator windows (not the lock screen, UAC prompts or exclusive full-screen games).
+rem   administrator  lets the hands click and type into administrator windows.
+rem Run build.bat first. Right-click this file -> Run as administrator, once, and again after rebuilding the hands.
+rem It makes a certificate that only this PC trusts, copies the hands to C:\Program Files\VoiceMouse\hands (the only
+rem place Windows grants UI access from), signs them, installs the task and checks that the hands started.
+rem If it reports error 0x800702E4, Windows will not let Task Scheduler start a UI-access program on your PC:
+rem then set HANDS_ADMIN_MANIFEST empty in build.bat, rebuild, and start the hands by double-clicking them instead.
 cd /d "%~dp0"
 net session >nul 2>&1
 if errorlevel 1 (

@@ -1,9 +1,8 @@
 @echo off
-rem Run the hands (voice_mouse_hands) as a server that starts ELEVATED at every logon, with no Windows prompt.
-rem This is the plain version (no UI access, so the grid cannot draw above the top window layer). For the full
-rem version use install_hands_signed.bat instead. Right-click this file -> Run as administrator, once.
-rem Why a scheduled task and not a Windows service: a service has no access to your desktop, so it could not
-rem click or type for you. The task uses no time limit and restarts the hands if they ever stop.
+rem Plain version of the hands task: administrator only, no UI access, nothing signed. Use install_hands_signed.bat
+rem for UI access too. Build with HANDS_UIACCESS empty in build.bat first, or Windows will not start the exe.
+rem The task starts the hands at every logon with no Windows prompt through a launcher that exits at once, so
+rem Task Scheduler's time limit can never kill them. Right-click -> Run as administrator, once.
 cd /d "%~dp0"
 net session >nul 2>&1
 if errorlevel 1 (

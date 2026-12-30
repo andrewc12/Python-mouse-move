@@ -1,30 +1,38 @@
 # Installs the Voice Mouse hands so they start at every logon and keep running (like a server).
-#   -Signed   (install_hands_signed.bat)  UI access: make a certificate, trust it, sign the hands, copy them to
-#             Program Files, start them from a Startup shortcut. Gives the grid / status box the top window layer
-#             and lets the hands reach administrator windows, with no Windows prompt.
-#   (default) (install_hands_task.bat)    an ordinary exe, started elevated by a scheduled task (no UI access).
+#   -Signed   (install_hands_signed.bat)  UI access AND administrator in one: make a certificate, trust it, sign the
+#             hands, install them under Program Files. Windows then gives them the top window layer and full
+#             administrator rights, with no prompt.
+#   (default) (install_hands_task.bat)    the plain version: administrator only, no UI access, no signing.
+# Both start the hands from a scheduled task (the only way to get an administrator program at logon without a
+# prompt). The task runs "voice_mouse_hands.exe --spawn": that copy starts the real, long-lived copy as a separate
+# process and exits at once, so Task Scheduler's time limit and "stop the task" can never kill the hands. The task
+# also re-runs every 10 minutes; a copy that is already running just says so and exits, a dead one is replaced.
 # Run it as administrator (the .bat files check that). Nothing here touches the speech program or its models.
 param([switch]$Signed)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $taskName = 'VoiceMouseHands'
 $user = "$env:USERDOMAIN\$env:USERNAME"
+$dataDir = Join-Path $env:LOCALAPPDATA 'voice_mouse'
+$tokenFile = Join-Path $dataDir 'hands.json'
+$logFile = Join-Path $dataDir 'hands.log'
 
 function Stop-Hands {
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Get-Process -Name voice_mouse_hands -ErrorAction SilentlyContinue | Stop-Process -Force
+    Remove-Item $tokenFile -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 500
 }
 
-if ($Signed) {
-    $src = Join-Path $here 'dist\hands'
-    $dst = Join-Path $env:ProgramFiles 'VoiceMouse\hands'
-    $exe = Join-Path $dst 'voice_mouse_hands.exe'
-    if (-not (Test-Path (Join-Path $src 'voice_mouse_hands.exe'))) {
-        throw "dist\hands\voice_mouse_hands.exe not found. Run build.bat first (part 1 builds it)."
-    }
-    Stop-Hands
+$src = Join-Path $here 'dist\hands'
+$dst = Join-Path $env:ProgramFiles 'VoiceMouse\hands'
+$exe = Join-Path $dst 'voice_mouse_hands.exe'
+if (-not (Test-Path (Join-Path $src 'voice_mouse_hands.exe'))) {
+    throw "dist\hands\voice_mouse_hands.exe not found. Run build.bat first (part 1 builds it)."
+}
+Stop-Hands
 
+if ($Signed) {
     # 1. a code-signing certificate that only this PC trusts
     $subject = 'CN=Voice Mouse (local certificate)'
     $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object {
@@ -40,41 +48,54 @@ if ($Signed) {
         $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($name, 'LocalMachine')
         $store.Open('ReadWrite'); $store.Add($pub); $store.Close()
     }
-    # 3. copy to a protected folder (Windows only grants UI access to programs run from there), then sign
-    Write-Host "Copying the hands to $dst ..."
-    & robocopy $src $dst /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+}
+
+# 3. install into a protected folder. Windows only grants UI access from there, and an administrator program must
+#    not live where ordinary programs can overwrite it.
+Write-Host "Copying the hands to $dst ..."
+& robocopy $src $dst /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+if ($Signed) {
     $sig = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256
     if ($sig.Status -ne 'Valid') { throw "Signing did not give a valid signature: $($sig.Status) $($sig.StatusMessage)" }
     Write-Host 'Signed.'
+}
+# an older version started this from a Startup shortcut; an administrator program cannot start that way
+Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) 'Voice Mouse hands.lnk') -ErrorAction SilentlyContinue
 
-    # 4. start at logon from a Startup shortcut. (Task Scheduler cannot start UI-access programs; Explorer can.)
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Voice Mouse hands.lnk'
-    $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
-    $sh.TargetPath = $exe; $sh.WorkingDirectory = $dst; $sh.Save()
-    Write-Host "Startup shortcut: $lnk"
-    # start it now the way the logon does: through Explorer, as your normal user (not as this elevated window)
-    Start-Process explorer.exe -ArgumentList "`"$exe`""
-    Write-Host 'Started. Check %LOCALAPPDATA%\voice_mouse\hands.log: it says "UI access: yes" when it worked.'
+# 4. the task: logon + every 10 minutes, administrator, launcher that exits at once
+$action = New-ScheduledTaskAction -Execute $exe -Argument '--spawn' -WorkingDirectory $dst
+$logon = New-ScheduledTaskTrigger -AtLogOn -User $user
+$again = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 10) `
+    -RepetitionDuration (New-TimeSpan -Days 3650)
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($logon, $again) -Principal $principal `
+    -Settings $settings -Force | Out-Null
+Write-Host "Task '$taskName' installed for $user."
+
+# 5. start it now and check that it really came up
+Start-ScheduledTask -TaskName $taskName
+$ok = $false
+for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
+    Start-Sleep -Seconds 1
+    $ok = Test-Path $tokenFile
+}
+if ($ok) {
+    Start-Sleep -Seconds 1
+    $line = Get-Content $logFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'hands ready' } | Select-Object -Last 1
+    Write-Host "The hands are running: $line"
+    if ($Signed -and $line -notmatch 'UI access: yes') {
+        Write-Warning 'They are running, but WITHOUT UI access. Rebuild with build.bat and install again; if it persists see the notes in install_hands_signed.bat.'
+    }
 }
 else {
-    $exe = @('dist\hands\voice_mouse_hands.exe', 'dist\voice_mouse_hands.exe', 'voice_mouse_hands.exe') |
-        ForEach-Object { Join-Path $here $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($exe) { $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory (Split-Path $exe) }
-    else {
-        $py = (Get-Command pythonw.exe, pyw.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-        if (-not $py) { throw 'No hands exe found and no pythonw. Run build.bat or install Python.' }
-        $action = New-ScheduledTaskAction -Execute $py -Argument "`"$(Join-Path $here 'voice_mouse_hands.py')`"" -WorkingDirectory $here
+    $info = Get-ScheduledTaskInfo -TaskName $taskName
+    Write-Warning ("The hands did not start. Last task result: 0x{0:X}. Look at {1}." -f $info.LastTaskResult, $logFile)
+    if ($info.LastTaskResult -eq 0x800702E4) {
+        Write-Warning 'Windows refused to start the program from Task Scheduler because it needs UI access (error 740). Build it without UI access (empty HANDS_UIACCESS in build.bat) and run install_hands_task.bat.'
     }
-    Stop-Hands
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-    # no time limit (the default kills a task after 3 days) and restart it if it ever stops
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 `
-        -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $taskName
-    Write-Host "Installed task '$taskName' for $user and started it. It runs elevated whenever you are logged in."
+    exit 1
 }
 Write-Host 'Done. Start the program with run_voice_mouse.bat'

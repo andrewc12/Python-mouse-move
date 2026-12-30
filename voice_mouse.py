@@ -1129,12 +1129,12 @@ def self_command() -> list[str]:
     return [sys.executable, os.path.abspath(sys.argv[0]), *args]
 
 
-def relaunch_command() -> list[str]:
+def relaunch_command(extra=()) -> list[str]:
     """Command line that starts this program again with the same options, listening from the start."""
     cmd = self_command()
     if "--start-awake" not in cmd:
         cmd.append("--start-awake")
-    return cmd
+    return cmd + [a for a in extra if a not in cmd]
 
 
 # Windows process priority classes. "realtime" is deliberately not offered: it can starve the system's
@@ -1170,11 +1170,11 @@ def hide_console() -> None:
         ctypes.windll.user32.ShowWindow(hwnd, 0)             # SW_HIDE
 
 
-def reload_program() -> None:
+def reload_program(extra_args=()) -> None:
     """Start a fresh copy, then exit this one (which frees the microphone and the hooks)."""
     import subprocess
     print("reloading ...")
-    subprocess.Popen(relaunch_command())
+    subprocess.Popen(relaunch_command(extra_args))
     if sys.stdout:                      # None when run with pythonw / no console
         sys.stdout.flush()
     os._exit(0)
@@ -2330,11 +2330,13 @@ def connect_hands(token_file: str, wait: float = 0.0, sleep=time.sleep, clock=ti
             sleep(0.25)
 
 
-def launch_hands_admin(token_file: str, wait: float = 60.0) -> HandsClient:
+def launch_hands_admin(token_file: str, wait: float = 60.0, existing_wait: float = 0.0) -> HandsClient:
     """Use a hands process that is already running; if there is none, start one elevated (UAC
-    prompt) and connect to it. Reusing one means a reload or a crash restart never asks again."""
+    prompt) and connect to it. Reusing one means a reload or a crash restart never asks again.
+    `existing_wait`: how long to keep looking for a running one first (after a reload the hands are
+    restarting themselves and are briefly unreachable)."""
     try:
-        return connect_hands(token_file)
+        return connect_hands(token_file, wait=existing_wait)
     except HandsError:
         pass
     import ctypes
@@ -2344,6 +2346,25 @@ def launch_hands_admin(token_file: str, wait: float = 60.0) -> HandsClient:
     if ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, subprocess.list2cmdline(args), None, 1) <= 32:
         raise HandsError("could not start the hands as administrator (prompt declined?)")
     return connect_hands(token_file, wait=wait)
+
+
+def reload_hands(token_file: str, client_factory=None) -> bool:
+    """Tell the running hands process to restart itself from disk (so a rebuilt hands exe is picked up
+    too). Best effort: True if it accepted the request."""
+    try:
+        client = (client_factory or HandsClient)(token_file).open()
+    except (HandsError, OSError, ValueError, KeyError) as e:
+        print(f"hands: not reloaded ({e})")
+        return False
+    try:
+        client.call("reload")
+        print("hands: told to reload from disk")
+        return True
+    except HandsError as e:
+        print(f"hands: reload refused ({e})")
+        return False
+    finally:
+        client.close()
 
 
 def foreground_window() -> int:
@@ -3071,6 +3092,7 @@ def main() -> None:
     ap.add_argument("--admin", action="store_true",
                     help="restart elevated (UAC prompt) so clicks and keys also reach administrator "
                          "windows, which Windows otherwise blocks")
+    ap.add_argument("--wait-hands", action="store_true", help=argparse.SUPPRESS)    # set by the reload phrase
     ap.add_argument("--use-hands", action="store_true",
                     help="send all clicks, keys and typing to a separate voice_mouse_hands.py process "
                          "(which may run as administrator) instead of doing them here")
@@ -3173,7 +3195,7 @@ def main() -> None:
     hands = None
     if args.admin_hands and not args.supervised_by:       # once, in the outermost process: restarts reuse it
         try:
-            hands = launch_hands_admin(args.hands_file)
+            hands = launch_hands_admin(args.hands_file, existing_wait=20.0 if args.wait_hands else 0.0)
         except HandsError as e:
             sys.exit(f"Could not start the elevated input helper: {e}")
         args.use_hands = True
@@ -3229,8 +3251,14 @@ def main() -> None:
             threading.Thread(target=winsound.Beep, args=(1300 if state == DICTATE else 700, 70),
                              daemon=True).start()
 
+    def reload_everything() -> None:
+        """The reload phrase: restart the hands from disk too (if they are in use), then this program."""
+        if args.use_hands:
+            reload_hands(args.hands_file)
+        reload_program(["--wait-hands"] if args.use_hands else ())
+
     ctl = Controller(screen, mouse, overlay, on_state=on_state, keyboard=keyboard,
-                     media=None if args.no_media else media_dev, on_reload=reload_program,
+                     media=None if args.no_media else media_dev, on_reload=reload_everything,
                      windows=window)
     if args.start_awake:
         ctl.handle("start")

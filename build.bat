@@ -22,13 +22,13 @@ rem Settings (edit here):
 set "HANDS_CONSOLE=disable"
 set "MAIN_CONSOLE=force"
 set "HANDS_UIACCESS=--windows-uac-uiaccess"
-set "HANDS_ADMIN_MANIFEST="
+set "HANDS_ADMIN_MANIFEST=--windows-uac-admin"
 rem   HANDS_CONSOLE / MAIN_CONSOLE: force = show a console, disable = no console (the hands write hands.log,
 rem   the main program writes voice_mouse.log).
-rem   HANDS_UIACCESS: the accessibility flag that lets the hands draw above every other window and drive
-rem   elevated windows (see install_hands_signed.bat). Empty it to build an ordinary exe.
-rem   HANDS_ADMIN_MANIFEST: set to --windows-uac-admin to ALSO run the hands as full administrator
-rem   (a Windows prompt at every start). Usually not needed: UI access already reaches administrator windows.
+rem   HANDS_UIACCESS: the accessibility flag that lets the hands draw above every other window.
+rem   HANDS_ADMIN_MANIFEST: makes the hands full administrator too. Both are on: one program with both
+rem   privileges, started by the scheduled task (install_hands_signed.bat). Empty either to drop it; with
+rem   HANDS_UIACCESS empty the plain install_hands_task.bat is enough (no certificate needed).
 
 cd /d "%~dp0"
 set "WHAT=%~1"

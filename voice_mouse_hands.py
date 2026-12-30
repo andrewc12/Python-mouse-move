@@ -25,6 +25,12 @@ Files. Because this file is small and has no model code, it is the one to give t
 it with build.bat, then run install_hands_signed.bat (makes and trusts a test certificate, signs and
 installs it, and starts it at logon). Use --no-ui to leave the drawing to the main program instead.
 
+Started by Task Scheduler (install_hands_signed.bat): the task runs "voice_mouse_hands.exe --spawn", which starts
+the real copy as a separate detached process and exits at once, so the task's time limit can never end the hands.
+The task runs again every 10 minutes; if a copy is already serving it just says so and exits. The reload phrase
+("super secret dev menu reload") also sends the hands a "reload" request: they start a fresh copy from disk,
+wait for themselves to exit, and the new copy takes over.
+
 What this does NOT protect against: anything running as you can read the token file, so it can ask
 the hands to press keys as administrator. The split keeps big, downloaded model code out of the
 elevated process; it does not make an untrusted program on your account safe.
@@ -500,9 +506,10 @@ class Hands:
     """Carries out validated requests on the injected backends (Win* classes, or fakes in tests).
     One input request at a time: the lock keeps typing, key presses and mouse moves from interleaving."""
 
-    def __init__(self, mouse, keyboard, window, media, typer, ui: UiHost | None = None):
+    def __init__(self, mouse, keyboard, window, media, typer, ui: UiHost | None = None, on_reload=None):
         self.mouse, self.keyboard, self.window, self.media, self.typer = mouse, keyboard, window, media, typer
         self.ui = ui
+        self.on_reload = on_reload          # called (after the reply is sent) to restart from disk
         self.lock = threading.Lock()
 
     def handle(self, msg) -> dict:
@@ -573,6 +580,12 @@ class Hands:
 
     def op_media(self, msg):
         self.media.send(_choice(msg, "action", MEDIA_ACTIONS))
+
+    def op_reload(self, msg):
+        """Start a fresh copy of this program from disk and exit (the dev reload phrase sends this)."""
+        if self.on_reload is None:
+            raise BadRequest("this helper cannot reload itself")
+        threading.Timer(0.3, self.on_reload).start()        # after this reply has gone out
 
     # ---- screen drawing (needs a UiHost)
     def op_ui_init(self, msg):
@@ -704,6 +717,94 @@ def watch_idle(srv: _Server, idle_s: float, interval: float = 1.0, clock=time.mo
     return t
 
 
+def hands_alive(token_file: str, timeout: float = 1.5) -> bool:
+    """Is a hands process already serving on this token file? (Used to avoid starting a second one.)"""
+    try:
+        info = read_token_file(token_file)
+        with socket.create_connection(("127.0.0.1", info["port"]), timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall((json.dumps({"op": "hello", "token": info["token"]}) + "\n").encode("utf-8"))
+            return bool(json.loads(sock.makefile("rb").readline(MAX_LINE) or b"{}").get("ok"))
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x00100000, False, pid)            # SYNCHRONIZE
+        if not h:
+            return False
+        try:
+            return k.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0x102     # WAIT_TIMEOUT: still running
+        finally:
+            k.CloseHandle(ctypes.c_void_p(h))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def wait_for_exit(pid: int, timeout: float = 20.0, alive=pid_alive, sleep=time.sleep, clock=time.monotonic) -> bool:
+    """Wait for process `pid` to end (the copy this one is replacing). True if it did."""
+    deadline = clock() + timeout
+    while alive(pid):
+        if clock() >= deadline:
+            return False
+        sleep(0.1)
+    return True
+
+
+def child_args(argv) -> list[str]:
+    """The command-line options a freshly spawned copy should get: ours, without the one-shot ones
+    (--spawn: "start the real copy and exit"; --after-pid N: "wait for the copy being replaced")."""
+    out, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a == "--after-pid":
+            skip = True
+        elif a == "--spawn" or a.startswith("--after-pid="):
+            continue
+        else:
+            out.append(a)
+    return out
+
+
+def spawn_detached(cmd: list[str], popen=None, shell_open=None) -> bool:
+    """Start `cmd` as a separate process that outlives this one and is not tied to whatever started us
+    (Task Scheduler ends a task's whole process tree when the task is stopped or times out). Tries to
+    break away from the task's job object; if Windows will not allow that it starts it normally, and
+    if the program wants UI access / elevation (error 740) it is started through the shell instead."""
+    import subprocess
+    popen = popen or subprocess.Popen
+    DETACHED, NEW_GROUP, BREAKAWAY = 0x00000008, 0x00000200, 0x01000000
+    flags = (DETACHED | NEW_GROUP) if sys.platform == "win32" else 0
+    for extra in ((BREAKAWAY, 0) if sys.platform == "win32" else (0,)):
+        try:
+            popen(cmd, creationflags=flags | extra, close_fds=True, stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except OSError as e:
+            if getattr(e, "winerror", None) == 740:
+                break
+            print(f"hands: could not start {cmd[0]} ({'with' if extra else 'without'} job breakaway): {e}")
+    if sys.platform != "win32":
+        return False
+    shell_open = shell_open or _shell_open
+    return shell_open(cmd[0], subprocess.list2cmdline(cmd[1:]))
+
+
+def _shell_open(exe: str, args: str) -> bool:
+    import ctypes
+    return ctypes.windll.shell32.ShellExecuteW(None, "open", exe, args, None, 0) > 32      # SW_HIDE
+
+
 def relaunch_elevated() -> bool:
     """Start this file again with the UAC prompt. True if Windows started it."""
     import ctypes
@@ -767,6 +868,11 @@ def main(argv=None) -> int:
     ap.add_argument("--log", metavar="FILE", help="write everything printed here to FILE (default: hands.log "
                     "next to the token file), so a hidden or scheduled run can still be diagnosed")
     ap.add_argument("--no-log", action="store_true", help="do not write a log file")
+    ap.add_argument("--spawn", action="store_true",
+                    help="start the real copy as a separate, detached process and exit at once. Run it from "
+                         "Task Scheduler so the long-lived hands are not part of the task (Task Scheduler "
+                         "ends a task's processes when it times out) and keep running after the task ends")
+    ap.add_argument("--after-pid", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--no-ui", action="store_true",
                     help="do not draw the grid and status box here (the main program then draws them itself)")
     args = ap.parse_args(argv)
@@ -778,6 +884,21 @@ def main(argv=None) -> int:
         print("Could not get administrator rights (prompt declined?); carrying on without them.")
     if not args.no_log:
         open_log(args.log or os.path.join(os.path.dirname(os.path.abspath(args.token_file)), "hands.log"))
+    if args.after_pid:                                # we are the reload copy: let the old one finish first
+        if not wait_for_exit(args.after_pid):
+            print(f"hands: the copy being replaced (pid {args.after_pid}) is still running; carrying on")
+    if args.spawn:
+        cmd = hands_self_command()
+        cmd = [*cmd[:len(cmd) - len(sys.argv[1:] if argv is None else argv)], *child_args(
+            sys.argv[1:] if argv is None else argv)]
+        if hands_alive(args.token_file):
+            print("hands: already running; nothing to start")
+            return 0
+        print(f"hands: starting the long-running copy: {cmd}")
+        return 0 if spawn_detached(cmd) else 1
+    if hands_alive(args.token_file):                  # a second copy would take over the token file
+        print(f"hands: already running (token file {args.token_file}); exiting")
+        return 0
     make_dpi_aware()
     root = ui = None
     if not args.no_ui:
@@ -790,9 +911,23 @@ def main(argv=None) -> int:
         except Exception as e:
             print(f"hands: no screen drawing ({type(e).__name__}: {e}); the main program will draw instead")
             root = ui = None
-    hands = Hands(WinMouse(), WinKeyboard(), WinWindow(), WinMedia(), WinTyper(), ui=ui)
+    box: dict = {}
+
+    def reload_from_disk() -> None:
+        """Start a fresh copy of this program from disk, then stop serving (so this process exits)."""
+        cmd = hands_self_command()
+        n = len(sys.argv[1:] if argv is None else argv)
+        new = [*cmd[:len(cmd) - n], *child_args(sys.argv[1:] if argv is None else argv),
+               "--after-pid", str(os.getpid())]
+        print(f"hands: reloading from disk: {new}")
+        if spawn_detached(new):
+            box["srv"].shutdown()
+        else:
+            print("hands: could not start the new copy; staying as I am")
+
+    hands = Hands(WinMouse(), WinKeyboard(), WinWindow(), WinMedia(), WinTyper(), ui=ui, on_reload=reload_from_disk)
     token = secrets.token_hex(32)
-    srv = make_server(hands, token, args.port)
+    srv = box["srv"] = make_server(hands, token, args.port)
     port = srv.server_address[1]
     write_token_file(args.token_file, port, token)
     print(f"hands ready on 127.0.0.1:{port} ({'administrator' if is_admin() else 'NOT administrator'}; "

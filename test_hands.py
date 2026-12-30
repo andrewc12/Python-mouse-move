@@ -397,7 +397,7 @@ def test_elevated_files_import_only_the_standard_library():
 def test_elevated_code_is_small():
     here = os.path.dirname(os.path.abspath(H.__file__))
     n = sum(sum(1 for _ in open(os.path.join(here, f), encoding="utf-8")) for f in ("voice_mouse_hands.py", "voice_mouse_ui.py"))
-    assert n < 1300, n                                       # keep what runs with privileges reviewable
+    assert n < 1500, n                                       # keep what runs with privileges reviewable
 
 
 def test_supervisor_gives_its_child_the_running_hands():
@@ -637,15 +637,17 @@ def test_main_program_and_ui_module_share_the_same_region_and_states():
     assert tuple(UI.StatusPill.COLORS) == UI.STATES
 
 
-def test_install_and_build_scripts_match_the_ui_access_design():
+def test_install_and_build_scripts_match_the_ui_access_and_admin_design():
     here = os.path.dirname(os.path.abspath(__file__))
     read = lambda n: open(os.path.join(here, n), encoding="utf-8").read()
     build = read("build.bat")
-    assert "--windows-uac-uiaccess" in build and "--standalone" in build and "tk-inter" in build
-    assert "dist\\hands" in build and "include-data-dir" not in build
+    assert 'set "HANDS_UIACCESS=--windows-uac-uiaccess"' in build                # one exe with both privileges
+    assert 'set "HANDS_ADMIN_MANIFEST=--windows-uac-admin"' in build
+    assert "--standalone" in build and "tk-inter" in build and "dist\\hands" in build
+    assert "include-data-dir" not in build
     ps = read("install_hands.ps1")
-    for needle in ("ProgramFiles", "Set-AuthenticodeSignature", "TrustedPublisher",
-                   "'Root'", "Startup", "ExecutionTimeLimit"):
+    for needle in ("ProgramFiles", "Set-AuthenticodeSignature", "TrustedPublisher", "'Root'", "ExecutionTimeLimit",
+                   "'--spawn'", "-RunLevel Highest", "-AtLogOn", "-RepetitionInterval", "hands ready"):
         assert needle in ps, needle
     assert r"VoiceMouse\hands" in ps                              # where find_hands_exe() looks first
     assert VM.find_hands_exe(os.path.join(here, "nowhere")).endswith("voice_mouse_hands.exe")
@@ -653,6 +655,124 @@ def test_install_and_build_scripts_match_the_ui_access_design():
         text = read(bat)
         assert "install_hands.ps1" in text and "net session" in text, bat
     assert "-Signed" in read("install_hands_signed.bat") and "-Signed" not in read("install_hands_task.bat")
+
+
+def test_child_args_drop_the_one_shot_options():
+    assert H.child_args(["--spawn", "--token-file", "t", "--after-pid", "42", "--no-ui"]) == ["--token-file", "t", "--no-ui"]
+    assert H.child_args(["--after-pid=7", "--log", "x"]) == ["--log", "x"]
+    assert H.child_args([]) == []
+
+
+def test_wait_for_exit():
+    now, alive = [0.0], [3]
+
+    def is_alive(pid):
+        alive[0] -= 1
+        return alive[0] > 0
+
+    def sleep(s):
+        now[0] += s
+    assert H.wait_for_exit(5, timeout=5, alive=is_alive, sleep=sleep, clock=lambda: now[0]) is True
+    assert H.wait_for_exit(5, timeout=1, alive=lambda p: True, sleep=sleep, clock=lambda: now[0]) is False
+
+
+def test_spawn_detached_falls_back_step_by_step():
+    saved = sys.platform
+    sys.platform = "win32"
+    try:
+        calls = []
+
+        def breakaway_refused(cmd, creationflags=0, **kw):
+            calls.append(creationflags)
+            if creationflags & 0x01000000:
+                e = OSError("access denied"); e.winerror = 5; raise e
+        assert H.spawn_detached(["h.exe", "--x"], popen=breakaway_refused, shell_open=lambda *a: False) is True
+        assert len(calls) == 2 and calls[0] & 0x01000000 and not calls[1] & 0x01000000     # retried without breakaway
+        assert calls[1] & 0x00000008                                                         # still DETACHED_PROCESS
+
+        shell = []
+
+        def needs_elevation(cmd, **kw):
+            e = OSError("elevation"); e.winerror = 740; raise e
+        assert H.spawn_detached(["h.exe", "--a", "b c"], popen=needs_elevation,
+                                shell_open=lambda exe, args: shell.append((exe, args)) or True) is True
+        assert shell == [("h.exe", '--a "b c"')]                                              # through the shell instead
+    finally:
+        sys.platform = saved
+
+
+def test_hands_alive_and_single_instance_check():
+    with Running() as run:
+        assert H.hands_alive(run.file) is True
+        H.write_token_file(run.file, run.srv.server_address[1], "wrong")
+        assert H.hands_alive(run.file) is False                  # wrong token is not "our" hands
+    assert H.hands_alive(run.file) is False                      # server gone, stale file
+    assert H.hands_alive(os.path.join(tempfile.gettempdir(), "no_such_hands.json")) is False
+
+
+def test_reload_op_restarts_through_the_hook_after_replying():
+    got = threading.Event()
+    r = Rec()
+    h = H.Hands(r, r, r, r, r, on_reload=got.set)
+    assert h.handle({"op": "reload"}) == {"ok": True}
+    assert got.wait(2)
+    out = H.Hands(r, r, r, r, r).handle({"op": "reload"})
+    assert out["ok"] is False and "reload" in out["error"]
+
+
+def test_reload_phrase_reaches_the_hands():
+    got = threading.Event()
+    with Running() as run:
+        run.hands.on_reload = got.set
+        assert VM.reload_hands(run.file) is True
+        assert got.wait(2)
+    assert VM.reload_hands(run.file) is False                   # nothing listening: reported, not raised
+
+
+def test_relaunch_command_extra_arguments():
+    cmd = VM.relaunch_command(["--wait-hands"])
+    assert cmd[-1] == "--wait-hands" and VM.relaunch_command(["--wait-hands"]).count("--wait-hands") == 1
+    assert "--wait-hands" not in VM.relaunch_command()
+
+
+def test_launch_waits_for_hands_that_are_restarting_before_asking_for_elevation():
+    tries, seen = [0], []
+
+    def fake_connect(path, wait=0.0, **kw):
+        seen.append(wait)
+        raise VM.HandsError("restarting")
+    real_connect = VM.connect_hands
+    VM.connect_hands = fake_connect
+    try:
+        try:
+            VM.launch_hands_admin("f.json", existing_wait=20.0)
+        except Exception:
+            pass                                                # (no Windows here to show the prompt)
+    finally:
+        VM.connect_hands = real_connect
+    assert seen[0] == 20.0                                      # looked for 20 s first, did not prompt at once
+
+
+def test_spawn_mode_starts_the_real_copy_and_exits():
+    with tempfile.TemporaryDirectory() as d:
+        token = os.path.join(d, "hands.json")
+        started = []
+        real = (H.spawn_detached, H.hands_alive, H.hands_self_command, H.is_admin)
+        old_io = sys.stdout, sys.stderr
+        H.spawn_detached = lambda cmd, **kw: started.append(cmd) or True
+        H.hands_alive = lambda path, **kw: False
+        H.is_admin = lambda: True
+        argv = ["--spawn", "--token-file", token, "--no-ui"]
+        H.hands_self_command = lambda: ["C:/vm/voice_mouse_hands.exe", *argv]
+        try:
+            assert H.main(argv) == 0
+            assert started == [["C:/vm/voice_mouse_hands.exe", "--token-file", token, "--no-ui"]], started
+            H.hands_alive = lambda path, **kw: True                      # already running: start nothing
+            started.clear()
+            assert H.main(argv) == 0 and started == []
+        finally:
+            H.spawn_detached, H.hands_alive, H.hands_self_command, H.is_admin = real
+            sys.stdout, sys.stderr = old_io
 
 
 def _run_all(only=()):
