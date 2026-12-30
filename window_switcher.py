@@ -10,32 +10,18 @@ Keys:
   r ........ refresh the list
   q / Esc .. quit
 """
-import ctypes
 import msvcrt
 import os
-from ctypes import wintypes
 
 import pywintypes
 import win32api
 import win32con
 import win32gui
 
-DWMWA_CLOAKED = 14
-
-
-def is_cloaked(hwnd):
-    """True for windows hidden by Windows (e.g. UWP apps on other desktops).
-    pywin32 doesn't expose the DWM API, so this one check uses ctypes."""
-    cloaked = ctypes.c_int(0)
-    ctypes.windll.dwmapi.DwmGetWindowAttribute(
-        wintypes.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
-    )
-    return bool(cloaked.value)
-
 
 def is_switchable(hwnd):
     """Roughly the same rules Alt+Tab uses."""
-    if not win32gui.IsWindowVisible(hwnd) or is_cloaked(hwnd):
+    if not win32gui.IsWindowVisible(hwnd):
         return False
 
     ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
