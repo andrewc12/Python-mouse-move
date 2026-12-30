@@ -121,6 +121,30 @@ def test_every_operation_reaches_its_backend():
         ("act", "maximize"), ("send", "fast_forward")], r.log
 
 
+def test_window_list_and_switch_ops():
+    class Win:
+        def __init__(self): self.log = []
+        def list_windows(self): return [(11, "One"), (22, "Two")]
+        def switch(self, hwnd): self.log.append(hwnd); return hwnd == 22
+    w, r = Win(), Rec()
+    h = H.Hands(r, r, w, r, r)
+    assert h.handle({"op": "windows"}) == {"ok": True, "windows": [[11, "One"], [22, "Two"]]}
+    assert h.handle({"op": "window_switch", "hwnd": 22}) == {"ok": True, "switched": True}
+    assert h.handle({"op": "window_switch", "hwnd": 11}) == {"ok": True, "switched": False}
+    assert w.log == [22, 11] and r.log == []
+    for bad in ({"op": "window_switch"}, {"op": "window_switch", "hwnd": True},
+                {"op": "window_switch", "hwnd": "22"}, {"op": "window_switch", "hwnd": 0},
+                {"op": "window_switch", "hwnd": -5}, {"op": "window_switch", "hwnd": 2 ** 63}):
+        refused(h, bad)
+
+    class Empty:
+        def list_windows(self): return None
+        def switch(self, hwnd): return None
+    h = H.Hands(Rec(), Rec(), Empty(), Rec(), Rec())
+    assert h.handle({"op": "windows"}) == {"ok": True, "windows": []}
+    assert h.handle({"op": "window_switch", "hwnd": 7}) == {"ok": True, "switched": False}
+
+
 def test_bad_requests_are_refused_and_do_nothing():
     h, r = make_hands()
     bad = [
@@ -266,13 +290,15 @@ def test_client_and_stand_ins_drive_the_hands():
         VM.RemoteMouse(c).scroll("up", 3)
         VM.RemoteKeyboard(c).press(("ctrl",), "c", 2)
         VM.RemoteKeyboard(c).hold(["shift"]); VM.RemoteKeyboard(c).release(["shift"])
+        assert VM.RemoteWindow(c).list_windows() == []
+        assert VM.RemoteWindow(c).switch(123) is False
         VM.RemoteWindow(c).act("minimize")
         VM.RemoteMedia(c).send("next")
         VM.RemoteTyper(c).edit(1, "hi")
         c.close()
         assert run.rec.log == [
             ("move", 10, 20), ("click", "left", True), ("drag", "right", (1, 2), (3, 4)), ("scroll", "up", 3),
-            ("press", ["ctrl"], "c", 2), ("hold", ["shift"]), ("release", ["shift"]), ("act", "minimize"),
+            ("press", ["ctrl"], "c", 2), ("hold", ["shift"]), ("release", ["shift"]), ("list_windows",), ("switch", 123), ("act", "minimize"),
             ("send", "next"), ("edit", 1, "hi")], run.rec.log
 
 
@@ -397,7 +423,7 @@ def test_elevated_files_import_only_the_standard_library():
 def test_elevated_code_is_small():
     here = os.path.dirname(os.path.abspath(H.__file__))
     n = sum(sum(1 for _ in open(os.path.join(here, f), encoding="utf-8")) for f in ("voice_mouse_hands.py", "voice_mouse_ui.py"))
-    assert n < 1600, n                                       # keep what runs with privileges reviewable
+    assert n < 1700, n                                       # keep what runs with privileges reviewable
 
 
 def test_supervisor_gives_its_child_the_running_hands():

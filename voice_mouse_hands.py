@@ -229,26 +229,129 @@ class WinKeyboard:
 
 
 class WinWindow:
-    """Minimise / maximise / restore the window you are working in (the foreground window)."""
+    """Act on top-level windows: minimise / maximise / restore the foreground window, list the
+    windows Alt+Tab would show, and bring one of them to the front."""
     SW = {"minimize": 6, "maximize": 3, "restore": 9}          # SW_MINIMIZE, SW_MAXIMIZE, SW_RESTORE
     SHELL = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}   # desktop + taskbar
+    GWL_EXSTYLE, GW_OWNER = -20, 4
+    WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = 0x00000080, 0x00040000
+    MAX_TITLE = 160                 # enough to recognise a window, small enough for one socket reply
+    MAX_WINDOWS = 100
+    DWMWA_CLOAKED = 14
 
     def __init__(self):
         import ctypes
         from ctypes import wintypes
         self.ctypes = ctypes
         self.u = ctypes.windll.user32
-        self.u.GetForegroundWindow.restype = wintypes.HWND
-        self.u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        self.u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u = self.u
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.IsWindow.argtypes, u.IsWindow.restype = [wintypes.HWND], wintypes.BOOL
+        u.IsWindowVisible.argtypes, u.IsWindowVisible.restype = [wintypes.HWND], wintypes.BOOL
+        u.IsIconic.argtypes, u.IsIconic.restype = [wintypes.HWND], wintypes.BOOL
+        u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u.GetWindowTextLengthW.restype = ctypes.c_int
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.GetWindowLongW.restype = wintypes.LONG
+        u.GetWindow.argtypes, u.GetWindow.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+        u.SetForegroundWindow.argtypes, u.SetForegroundWindow.restype = [wintypes.HWND], wintypes.BOOL
+        u.BringWindowToTop.argtypes, u.BringWindowToTop.restype = [wintypes.HWND], wintypes.BOOL
+        u.FlashWindow.argtypes, u.FlashWindow.restype = [wintypes.HWND, wintypes.BOOL], wintypes.BOOL
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        self._wndenumproc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        u.EnumWindows.argtypes = [self._wndenumproc, wintypes.LPARAM]
+        u.EnumWindows.restype = wintypes.BOOL
+        try:
+            self.dwm = ctypes.windll.dwmapi
+            self.dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                                      ctypes.c_void_p, wintypes.DWORD]
+            self.dwm.DwmGetWindowAttribute.restype = wintypes.LONG
+        except Exception:                             # older Windows, or no DWM: no cloak check
+            self.dwm = None
+
+    def _class_name(self, hwnd) -> str:
+        buf = self.ctypes.create_unicode_buffer(256)
+        self.u.GetClassNameW(hwnd, buf, 256)
+        return buf.value
+
+    def _title(self, hwnd) -> str:
+        length = self.u.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buf = self.ctypes.create_unicode_buffer(min(length, self.MAX_TITLE) + 1)
+        self.u.GetWindowTextW(hwnd, buf, len(buf))
+        return buf.value.strip()[:self.MAX_TITLE]
+
+    def _cloaked(self, hwnd) -> bool:
+        """True for windows Windows itself hides (other virtual desktops, suspended UWP apps)."""
+        if self.dwm is None:
+            return False
+        cloaked = self.ctypes.c_int(0)
+        try:
+            rc = self.dwm.DwmGetWindowAttribute(hwnd, self.DWMWA_CLOAKED,
+                                                self.ctypes.byref(cloaked), self.ctypes.sizeof(cloaked))
+            return rc == 0 and cloaked.value != 0
+        except Exception:
+            return False
+
+    def is_switchable(self, hwnd) -> bool:
+        """The same rough rules Alt+Tab uses, plus this program's own windows and shell parts."""
+        u = self.u
+        if not u.IsWindowVisible(hwnd) or self._cloaked(hwnd):
+            return False
+        if not self._title(hwnd):
+            return False
+        ex_style = u.GetWindowLongW(hwnd, self.GWL_EXSTYLE)
+        if ex_style & self.WS_EX_TOOLWINDOW:
+            return False
+        if u.GetWindow(hwnd, self.GW_OWNER) and not ex_style & self.WS_EX_APPWINDOW:
+            return False                                   # owned dialogs are not Alt+Tab windows
+        if self._class_name(hwnd) in self.SHELL:
+            return False                                   # desktop and taskbar
+        pid = self.ctypes.c_ulong()
+        u.GetWindowThreadProcessId(hwnd, self.ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return False                                   # our own status box / this popup
+        return True
+
+    def list_windows(self) -> list[tuple[int, str]]:
+        """Switchable top-level windows in Windows' z-order (front to back)."""
+        found: list[tuple[int, str]] = []
+
+        def collect(hwnd, _param):
+            if len(found) < self.MAX_WINDOWS and self.is_switchable(hwnd):
+                found.append((int(hwnd), self._title(hwnd)))
+            return True
+
+        self.u.EnumWindows(self._wndenumproc(collect), 0)
+        return found
+
+    def switch(self, hwnd: int) -> bool:
+        """Bring `hwnd` to the foreground (restoring it first if it is minimised)."""
+        hwnd = int(hwnd)
+        if not self.u.IsWindow(hwnd):
+            print(f"switch window: {hwnd} is no longer open")
+            return False
+        if self.u.IsIconic(hwnd):
+            self.u.ShowWindow(hwnd, self.SW["restore"])
+        if self.u.SetForegroundWindow(hwnd):
+            print(f"switched to window {self._title(hwnd)!r}")
+            return True
+        # Windows lets the foreground process hand focus over. If that call was refused anyway,
+        # put the window at the top of its z-order and flash its taskbar button as a fallback.
+        self.u.BringWindowToTop(hwnd)
+        self.u.FlashWindow(hwnd, True)
+        print(f"could not bring window {self._title(hwnd)!r} to the front")
+        return False
 
     def act(self, action: str) -> None:
         hwnd = self.u.GetForegroundWindow()
         if not hwnd:
             return
-        buf = self.ctypes.create_unicode_buffer(256)
-        self.u.GetClassNameW(hwnd, buf, 256)
-        if buf.value in self.SHELL:                  # never minimise the desktop or the taskbar
+        if self._class_name(hwnd) in self.SHELL:         # never minimise the desktop or the taskbar
             print(f"{action} window: nothing to do (desktop or taskbar is focused)")
             return
         self.u.ShowWindow(hwnd, self.SW[action])
@@ -590,6 +693,13 @@ class Hands:
 
     def op_window(self, msg):
         self.window.act(_choice(msg, "action", WINDOW_ACTIONS))
+
+    def op_windows(self, msg):
+        """The switchable windows, in z-order, for the main program's \"switch windows\" popup."""
+        return {"windows": [[int(hwnd), str(title)] for hwnd, title in (self.window.list_windows() or [])]}
+
+    def op_window_switch(self, msg):
+        return {"switched": bool(self.window.switch(_int(msg, "hwnd", 1, 2 ** 63 - 1)))}
 
     def op_media(self, msg):
         self.media.send(_choice(msg, "action", MEDIA_ACTIONS))

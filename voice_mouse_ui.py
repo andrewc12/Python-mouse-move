@@ -1,5 +1,6 @@
 """
 voice_mouse_ui.py - the grid overlay and the status box, drawn with Tk (standard library only).
+(The "switch windows" popup lives in voice_mouse_windows.py: only the main program uses it.)
 
 Used in two places: by voice_mouse.py itself, or - when the program is started with --use-hands - by
 voice_mouse_hands.py, so the windows are drawn by the small helper that can hold the special

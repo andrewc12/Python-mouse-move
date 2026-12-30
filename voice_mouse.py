@@ -84,6 +84,8 @@ Windows (awake only; acts on the window you are using, never the desktop or task
   "minimize window"                    minimise it to the taskbar
   "maximize window"                    maximise it
   "restore window"                     bring a maximised window back to its normal size
+  "switch windows"                     open a list of the open windows; click one, or use
+                                       Up/Down + Enter, 1-9, R to refresh, Esc to close
   (US spellings: that is what the speech model knows.)
   "start menu"                         taps the Windows key (opens the Start menu); same as "press windows"
   "press context menu"                 the keyboard's menu key: opens the right-click menu for whatever
@@ -186,8 +188,9 @@ import zipfile
 from dataclasses import dataclass
 
 from voice_mouse_ui import (   # the grid overlay, status box and screen geometry (Tk, standard library only)
-    AWAKE, BUSY_STATES, CORNERS, DICTATE, GRID, LOCKED, MAX_INSET, SLEEPING, Overlay, Region, StatusPill, make_click_through,
-    next_inset, notification_state, primary_screen, raise_topmost)
+    AWAKE, BUSY_STATES, CORNERS, DICTATE, GRID, LOCKED, MAX_INSET, SLEEPING, Overlay, Region, StatusPill,
+    make_click_through, next_inset, notification_state, primary_screen, raise_topmost)
+from voice_mouse_windows import WindowSwitcher   # the "switch windows" popup (main program only)
 from voice_mouse_hands import (   # the input classes and key tables live in the small elevated-capable file
     MAX_BACKSPACES, MAX_LINE, MAX_TEXT, default_token_file, read_token_file,
     EXTENDED_KEYS, KEYUP, MEDIA_APPCOMMAND, MEDIA_VK, MODIFIER_KEYS, UNICODE, VK, VK_BACK, VK_RETURN,
@@ -240,6 +243,7 @@ COMMAND_TABLE: tuple[CommandSpec, ...] = (
     CommandSpec("minimize", _AW, (("minimize", "window"),), window=True, awake_only=True),
     CommandSpec("maximize", _AW, (("maximize", "window"),), window=True, awake_only=True),
     CommandSpec("restore", _AW, (("restore", "window"),), window=True, awake_only=True),
+    CommandSpec("switch", _AW, (("switch", "windows"),), awake_only=True),   # the window-list popup
     CommandSpec("reload", _AW, (("super", "secret", "dev", "menu", "reload"),), in_phrases=False),
     CommandSpec("dictate", _AW, (("dictate",),), awake_only=True),   # awake -> typing what you say
     # Lock: a deliberately long phrase, and it must be the WHOLE utterance (sequence_valid). While
@@ -483,7 +487,8 @@ BASE_EXAMPLES = _COMMON_EXAMPLES + ["move mouse", "mark", "back", "cancel", "sta
 GRID_BASE_EXAMPLES = [e for e in BASE_EXAMPLES if e != "start listening"]
 AWAKE_BASE_EXAMPLES = (list(_COMMON_EXAMPLES) + [" ".join(LOCK_WORDS), "lock time sixty minutes",
                                                  "lock time three hours", "lock time one hour"] + MEDIA_EXAMPLES + [" ".join(RELOAD_PHRASE)]
-                       + [" ".join(k) for k in WINDOW_COMMANDS] + ["press context menu", "start menu", "dictate"])
+                       + [" ".join(k) for k in WINDOW_COMMANDS] + ["press context menu", "start menu", "dictate",
+                                                                   "switch windows"])
 
 
 def grammar_sentences(g: _G, repeat: int = GRAMMAR_REPEAT, max_len: int = GRAMMAR_MAX_LEN,
@@ -1001,13 +1006,15 @@ class Controller:
     """State machine: SLEEPING <-> AWAKE <-> GRID / DICTATE / LOCKED. Talks to `mouse` and `overlay`."""
 
     def __init__(self, bounds: Region, mouse, overlay, on_state=lambda s: None, keyboard=None,
-                 media=None, on_reload=None, windows=None, dictation=None, on_note=None, clock=None):
+                 media=None, on_reload=None, windows=None, dictation=None, on_note=None, clock=None,
+                 window_menu=None):
         self.nav = GridNavigator(bounds)
         self.on_reload = on_reload or (lambda: print("reload requested (nothing wired up)"))
         self.mouse, self.overlay, self.on_state = mouse, overlay, on_state
         self.keyboard = keyboard
         self.media = media                    # object with .send(action), or None (--no-media)
         self.windows = windows                # object with .act(action): minimize/maximize/restore
+        self.window_menu = window_menu        # object with .open() / .close(): the "switch windows" list
         self.dictation = dictation            # DictationSession (or a stand-in); see "dictate"
         self.state = SLEEPING
         self.mark: tuple[int, int] | None = None
@@ -1023,6 +1030,11 @@ class Controller:
             self.mark = None
             self.nav.reset()
         was, self.state = self.state, state
+        if was != state and state in (SLEEPING, DICTATE, LOCKED) and self.window_menu:
+            try:
+                self.window_menu.close()          # the grid stays usable to click the list; these do not
+            except Exception as e:
+                print(f"could not close the window list: {e}")
         if was != state and self.dictation:
             self.dictation.cancel_pending()           # a queued "dictate" is stale once anything changes
             if state == DICTATE:
@@ -1139,6 +1151,11 @@ class Controller:
             elif cmd in WINDOW_COMMANDS.values():
                 if self.windows:
                     self.windows.act(cmd)
+            elif cmd == "switch":
+                if self.window_menu:
+                    self.window_menu.open()
+                else:
+                    print("switch windows: no window list is available")
             elif cmd == "grid":
                 self.nav.reset()
                 self.mark = None
@@ -2276,6 +2293,25 @@ class RemoteWindow:
     def act(self, action: str) -> None:
         self.hands.call("window", action=action)
 
+    def list_windows(self) -> list[tuple[int, str]]:
+        reply = self.hands.call("windows")
+        out = []
+        for item in reply.get("windows", []) or []:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                out.append((int(item[0]), str(item[1])))
+        return out
+
+    def switch(self, hwnd: int) -> bool:
+        # The popup (this process) is in the foreground when a window is chosen, so it can allow
+        # the hands process to pass that focus on. Without this, Windows may refuse the hands'
+        # SetForegroundWindow call, because the hands themselves were not the last to be used.
+        try:
+            import ctypes
+            ctypes.windll.user32.AllowSetForegroundWindow(ctypes.c_uint(-1).value)   # ASFW_ANY
+        except Exception:
+            pass
+        return bool(self.hands.call("window_switch", hwnd=int(hwnd)).get("switched"))
+
 
 class RemoteMedia:
     def __init__(self, hands: HandsClient):
@@ -3351,7 +3387,8 @@ def main() -> None:
 
     ctl = Controller(screen, mouse, overlay, on_state=on_state, keyboard=keyboard,
                      media=None if args.no_media else media_dev, on_reload=reload_everything,
-                     windows=window, on_note=lambda text: pill.flash(text))
+                     windows=window, on_note=lambda text: pill.flash(text),
+                     window_menu=WindowSwitcher(root, screen, window, on_note=lambda text: pill.flash(text)))
     if args.start_awake:
         ctl.handle("start")
 

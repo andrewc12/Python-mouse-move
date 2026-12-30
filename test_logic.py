@@ -561,7 +561,7 @@ def test_next_state_matches_controller():
 def test_per_state_grammars():
     assert AWAKE_GRAMMAR_G.first == {"click", "left", "right", "double", "mouse", "page", "press",
                                      "scroll", "stop", "media", "super", "minimize", "maximize", "restore",
-                                     "control", "alt", "shift", "start", "dictate", "lock"}, AWAKE_GRAMMAR_G.first
+                                     "control", "alt", "shift", "start", "dictate", "lock", "switch"}, AWAKE_GRAMMAR_G.first
     assert {"five", "mark", "cancel", "back", "move"} <= GRID_GRAMMAR_G.first
     assert not ({"five", "mark", "cancel", "back", "move"} & AWAKE_GRAMMAR_G.first)
     assert "start" not in GRID_GRAMMAR_G.first          # awake may start "start menu", but never "start listening"
@@ -1253,6 +1253,85 @@ def test_status_box_flash_pops_up_while_locked_then_hides_again():
         clock[0] += 2; p.tick(); assert p.hidden and not p.win.shown
     finally:
         UI.raise_topmost, UI.time.monotonic = saved, real
+
+
+class FakeMenu:
+    """Stands in for WindowSwitcher in controller tests."""
+    def __init__(self): self.log = []
+    def open(self): self.log.append("open")
+    def close(self): self.log.append("close")
+
+
+def test_switch_windows_popup_command():
+    assert V("switch windows", AWAKE) == ["switch"]
+    assert V("switch windows", GRID) is None and V("switch windows", SLEEPING) is None
+    for bad in ("switch", "windows", "switch window", "switch windows now"):
+        assert V(bad, AWAKE) is None, bad
+    assert "switch" in AWAKE_GRAMMAR_G.first and "switch" not in GRID_GRAMMAR_G.first
+    assert ("switch", "windows") in AWAKE_GRAMMAR_G.pairs
+    assert any("switch windows" in s for s in AWAKE_SENTENCES)
+    assert not any("switch" in s.split() for s in GRID_SENTENCES)
+
+    menu = FakeMenu()
+    c = Controller(Region(0, 0, 1920, 1080), FakeMouse(), FakeOverlay(), window_menu=menu)
+    say(c, "switch windows"); assert menu.log == [] and c.state == SLEEPING       # asleep: ignored
+    say(c, "start listening switch windows")
+    assert menu.log == ["open"] and c.state == AWAKE
+    say(c, "mouse grid")                                                         # grid can click the popup
+    assert menu.log == ["open"] and c.state == GRID
+    say(c, "cancel switch windows")
+    assert menu.log == ["open", "open"] and c.state == AWAKE
+    say(c, "stop listening")
+    assert menu.log == ["open", "open", "close"] and c.state == SLEEPING
+    c = Controller(Region(0, 0, 1920, 1080), FakeMouse(), FakeOverlay())
+    say(c, "start listening switch windows")                                     # no popup wired: no crash
+    assert c.state == AWAKE
+
+
+def test_popup_closes_when_locking_or_dictating():
+    menu = FakeMenu()
+    c = Controller(Region(0, 0, 1920, 1080), FakeMouse(), FakeOverlay(), window_menu=menu)
+    say(c, "start listening switch windows")
+    say(c, "lock one two three four")
+    assert c.state == LOCKED and menu.log == ["open", "close"]
+
+
+def test_window_switcher_selection_without_tk():
+    from voice_mouse_windows import WindowSwitcher
+
+    class Font:
+        def measure(self, text): return len(text) * 10
+    assert WindowSwitcher._clip("abc", Font(), 50) == "abc"
+    assert WindowSwitcher._clip("abcdef", Font(), 50) == "ab..."
+
+    picked = []
+
+    class Win:
+        def switch(self, hwnd): picked.append(hwnd); return hwnd == 22
+    s = WindowSwitcher.__new__(WindowSwitcher)          # no Tk window needed for this part
+    s.entries, s.windows, s.win, s.listbox = [(11, "One"), (22, "Two")], Win(), None, None
+    s.on_note = lambda text: None
+    assert s._choose(1) == "break" and picked == [22] and s.entries == []
+    assert s._choose(5) == "break" and picked == [22]                    # out of range: nothing happens
+    s.entries = [(11, "One")]
+    assert s._choose(0) == "break" and picked == [22, 11]
+
+
+def test_popup_asks_windows_for_the_focus_before_taking_keys():
+    from voice_mouse_windows import grab_foreground
+    calls = []
+
+    class U:
+        def GetAncestor(self, h, flag): calls.append(("root", h, flag)); return 99
+        def keybd_event(self, vk, scan, flags, extra): calls.append(("key", vk, flags))
+        def SetForegroundWindow(self, h): calls.append(("fg", h)); return 1
+
+    class W:
+        def update_idletasks(self): pass
+        def winfo_id(self): return 7
+    assert grab_foreground(W(), U()) is True
+    assert calls == [("root", 7, 2), ("key", 0x12, 0), ("key", 0x12, 2), ("fg", 99)]    # Alt tap, then focus
+    assert grab_foreground(object(), U()) is False                                      # never raises
 
 
 def test_reframer_recuts_blocks_into_frames():
