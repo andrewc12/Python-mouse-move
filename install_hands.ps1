@@ -64,7 +64,13 @@ if ($Signed) {
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) 'Voice Mouse hands.lnk') -ErrorAction SilentlyContinue
 
 # 4. the task: logon + every 10 minutes, administrator, launcher that exits at once
-$action = New-ScheduledTaskAction -Execute $exe -Argument '--spawn' -WorkingDirectory $dst
+# The task does not run the exe itself: Task Scheduler cannot start a UI-access program directly (Windows answers
+# "requires elevation", error 740). PowerShell asks the shell to open it instead, which goes through Windows'
+# application-launch service; that service also creates the process outside the task, so the task ending cannot
+# take the hands with it. --spawn then makes the hands start their long-lived copy and exit.
+$launch = "Start-Process -FilePath '$exe' -ArgumentList '--spawn' -Verb Open -WindowStyle Hidden"
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $dst `
+    -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "' + $launch + '"')
 $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
 $again = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 10) `
     -RepetitionDuration (New-TimeSpan -Days 3650)
@@ -94,7 +100,7 @@ else {
     $info = Get-ScheduledTaskInfo -TaskName $taskName
     Write-Warning ("The hands did not start. Last task result: 0x{0:X}. Look at {1}." -f $info.LastTaskResult, $logFile)
     if ($info.LastTaskResult -eq 0x800702E4) {
-        Write-Warning 'Windows refused to start the program from Task Scheduler because it needs UI access (error 740). Build it without UI access (empty HANDS_UIACCESS in build.bat) and run install_hands_task.bat.'
+        Write-Warning 'Windows refused to start the program (error 740). Run diagnose_hands.bat as administrator and send me its output.'
     }
     exit 1
 }

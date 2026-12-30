@@ -647,7 +647,7 @@ def test_install_and_build_scripts_match_the_ui_access_and_admin_design():
     assert "include-data-dir" not in build
     ps = read("install_hands.ps1")
     for needle in ("ProgramFiles", "Set-AuthenticodeSignature", "TrustedPublisher", "'Root'", "ExecutionTimeLimit",
-                   "'--spawn'", "-RunLevel Highest", "-AtLogOn", "-RepetitionInterval", "hands ready"):
+                   "--spawn", "-Verb Open", "powershell.exe", "-RunLevel Highest", "-AtLogOn", "-RepetitionInterval", "hands ready"):
         assert needle in ps, needle
     assert r"VoiceMouse\hands" in ps                              # where find_hands_exe() looks first
     assert VM.find_hands_exe(os.path.join(here, "nowhere")).endswith("voice_mouse_hands.exe")
